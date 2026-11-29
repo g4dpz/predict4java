@@ -43,12 +43,12 @@
 package uk.me.g4dpz.satellite;
 
 import java.io.Serializable;
-import java.text.DateFormatSymbols;
-import java.text.SimpleDateFormat;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.Date;
 import java.util.Locale;
 import java.util.Objects;
-import java.util.TimeZone;
 
 public class SatPassTime implements Serializable {
 
@@ -65,18 +65,11 @@ public class SatPassTime implements Serializable {
     private static final String NEW_LINE = "\n";
     private static final String DEG_NL = " deg.\n";
 
-    /** Format dates and times in UTC */
-    private static final TimeZone TZ = TimeZone.getTimeZone("UTC");
-
-    private static final SimpleDateFormat TIME_FORMAT;
-    private static final SimpleDateFormat DATE_FORMAT;
-
-    static {
-        TIME_FORMAT = new SimpleDateFormat("h:mm:ss a", DateFormatSymbols.getInstance(Locale.US));
-        TIME_FORMAT.setTimeZone(TZ);
-        DATE_FORMAT = new SimpleDateFormat("MMMMMM d, yyyy", DateFormatSymbols.getInstance(Locale.US));
-        DATE_FORMAT.setTimeZone(TZ);
-    }
+    /** Thread-safe UTC formatters. */
+    private static final DateTimeFormatter TIME_FORMAT =
+            DateTimeFormatter.ofPattern("h:mm:ss a", Locale.US).withZone(ZoneOffset.UTC);
+    private static final DateTimeFormatter DATE_FORMAT =
+            DateTimeFormatter.ofPattern("MMMM d, yyyy", Locale.US).withZone(ZoneOffset.UTC);
 
     /**
      * Constructor for creating a satellite pass with calculated TCA.
@@ -203,14 +196,16 @@ public class SatPassTime implements Serializable {
     public String toString() {
 
         final double duration = (endTime.getTime() - startTime.getTime()) / 60000.0;
+        final Instant startInstant = Instant.ofEpochMilli(startTime.getTime());
+        final Instant endInstant = Instant.ofEpochMilli(endTime.getTime());
 
-        return "Date: " + DATE_FORMAT.format(startTime)
+        return "Date: " + DATE_FORMAT.format(startInstant)
                 + NEW_LINE
                 + "Start Time: "
-                + TIME_FORMAT.format(startTime)
+                + TIME_FORMAT.format(startInstant)
                 + NEW_LINE
                 + "End Time: "
-                + TIME_FORMAT.format(endTime)
+                + TIME_FORMAT.format(endInstant)
                 + NEW_LINE
                 + String.format("Duration: %4.1f min.\n", duration)
                 + "AOS Azimuth: " + aos + DEG_NL

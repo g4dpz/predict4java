@@ -57,6 +57,9 @@ public class SatPos {
     /* WGS 84 Earth radius km */
     private static final double EARTH_RADIUS = 6.378137E3;
     private static final double R0 = 6378.16;
+    private static final double TWO_PI = Math.PI * 2.0;
+    private static final double RAD_TO_DEG = 360.0 / TWO_PI;
+    private static final double DEG_STEP_RAD = TWO_PI / 360.0;
 
     // the internal representation will be in radians
     private double azimuth;
@@ -307,26 +310,21 @@ public class SatPos {
      * @return formatted string with key position parameters
      */
     public String toShortString() {
-        String returnString = "";
-
         final NumberFormat numberFormat = NumberFormat.getNumberInstance();
+        final StringBuilder sb = new StringBuilder(128);
 
         numberFormat.setMaximumFractionDigits(0);
-        returnString = returnString
-                + "Elevation: " + numberFormat.format(elevation / (Math.PI * 2.0) * 360) + DEG_CR
-                + "Azimuth: " + numberFormat.format(azimuth / (Math.PI * 2.0) * 360) + DEG_CR;
+        sb.append("Elevation: ").append(numberFormat.format(elevation * RAD_TO_DEG)).append(DEG_CR)
+                .append("Azimuth: ").append(numberFormat.format(azimuth * RAD_TO_DEG)).append(DEG_CR);
 
         numberFormat.setMaximumFractionDigits(2);
-        returnString = returnString
-                + "Latitude: " + numberFormat.format(latitude / (Math.PI * 2.0) * 360) + DEG_CR
-                + "Longitude: " + numberFormat.format(longitude / (Math.PI * 2.0) * 360) + DEG_CR;
+        sb.append("Latitude: ").append(numberFormat.format(latitude * RAD_TO_DEG)).append(DEG_CR)
+                .append("Longitude: ").append(numberFormat.format(longitude * RAD_TO_DEG)).append(DEG_CR);
 
         numberFormat.setMaximumFractionDigits(0);
-        returnString = returnString
-                + "Range: " + numberFormat.format(range) + " Km";
+        sb.append("Range: ").append(numberFormat.format(range)).append(" Km");
 
-        return returnString;
-
+        return sb.toString();
     }
 
     /**
@@ -366,6 +364,16 @@ public class SatPos {
 
     }
 
+    private static double normalizeLongitudeRad(double rangelong) {
+        while (rangelong < 0.0) {
+            rangelong += TWO_PI;
+        }
+        while (rangelong > TWO_PI) {
+            rangelong -= TWO_PI;
+        }
+        return rangelong;
+    }
+
     /**
      * Calculates the footprint range circle points for the satellite.
      * Internal helper method that computes latitude/longitude pairs forming the satellite's 
@@ -383,60 +391,76 @@ public class SatPos {
         final double beta = (0.5 * dia) / R0;
         final double[][] result = new double[360][2];
 
-        for (int azi = 0; azi < 360; azi++) {
-            final double azimuth = (double)(azi / 360.0) * 2.0 * Math.PI;
-            double rangelat = Math.asin(Math.sin(latitude) * Math.cos(beta) + Math.cos(azimuth) * Math.sin(beta)
-                    * Math.cos(latitude));
-            final double num = Math.cos(beta) - (Math.sin(latitude) * Math.sin(rangelat));
-            final double den = Math.cos(latitude) * Math.cos(rangelat);
-            double rangelong;
+        final double sinLat = Math.sin(latitude);
+        final double cosLat = Math.cos(latitude);
+        final double sinBeta = Math.sin(beta);
+        final double cosBeta = Math.cos(beta);
+        final double sinLatCosBeta = sinLat * cosBeta;
+        final double sinBetaCosLat = sinBeta * cosLat;
+        final boolean overPole = beta > ((Math.PI / 2.0) - latitude);
+        final double normalizedLonDeg = normalizeLongitudeRad(longitude) * RAD_TO_DEG;
+        final double overPoleLonDeg = normalizeLongitudeRad(longitude + Math.PI) * RAD_TO_DEG;
 
-            if (azi == 0 && (beta > ((Math.PI / 2.0) - latitude))) {
-                rangelong = longitude + Math.PI;
-            }
-            else if (azi == 180 && (beta > ((Math.PI / 2.0) - latitude))) {
-                rangelong = longitude + Math.PI;
-            }
-            else if (Math.abs(num / den) > 1.0) {
-                rangelong = longitude;
+        // Azimuth 0 deg (cos(0) = 1)
+        {
+            final double rangelat0 = Math.asin(sinLatCosBeta + sinBetaCosLat);
+            final double rangelong0Deg;
+            if (overPole) {
+                rangelong0Deg = overPoleLonDeg;
             }
             else {
-                if ((180 - azi) >= 0) {
-                    rangelong = longitude - Math.acos(num / den);
+                final double ratio = (cosBeta - sinLat * Math.sin(rangelat0)) / (cosLat * Math.cos(rangelat0));
+                if (Math.abs(ratio) > 1.0) {
+                    rangelong0Deg = normalizedLonDeg;
                 }
                 else {
-                    rangelong = longitude + Math.acos(num / den);
+                    rangelong0Deg = normalizeLongitudeRad(longitude - Math.acos(ratio)) * RAD_TO_DEG;
                 }
             }
+            result[0][0] = rangelat0 * RAD_TO_DEG;
+            result[0][1] = rangelong0Deg;
+        }
 
-            while (rangelong < 0.0) {
-                rangelong += Math.PI * 2.0;
+        // Azimuth 180 deg (cos(pi) = -1)
+        {
+            final double rangelat180 = Math.asin(sinLatCosBeta - sinBetaCosLat);
+            final double rangelong180Deg;
+            if (overPole) {
+                rangelong180Deg = overPoleLonDeg;
             }
-
-            while (rangelong > Math.PI * 2.0) {
-                rangelong -= Math.PI * 2.0;
+            else {
+                final double ratio = (cosBeta - sinLat * Math.sin(rangelat180)) / (cosLat * Math.cos(rangelat180));
+                if (Math.abs(ratio) > 1.0) {
+                    rangelong180Deg = normalizedLonDeg;
+                }
+                else {
+                    rangelong180Deg = normalizeLongitudeRad(longitude - Math.acos(ratio)) * RAD_TO_DEG;
+                }
             }
+            result[180][0] = rangelat180 * RAD_TO_DEG;
+            result[180][1] = rangelong180Deg;
+        }
 
-            rangelat = (rangelat / (2.0 * Math.PI)) * 360.0;
-            rangelong = (rangelong / (2.0 * Math.PI)) * 360.0;
+        // Symmetric azimuth pairs (azi and 360 - azi share cos(azimuth), rangelat, and |deltaLon|)
+        for (int azi = 1; azi < 180; azi++) {
+            final double cosAzi = Math.cos(azi * DEG_STEP_RAD);
+            final double rangelat = Math.asin(sinLatCosBeta + cosAzi * sinBetaCosLat);
+            final double rangelatDeg = rangelat * RAD_TO_DEG;
+            final double ratio = (cosBeta - sinLat * Math.sin(rangelat)) / (cosLat * Math.cos(rangelat));
 
-//            if (rangelong < 180.0) {
-//                rangelong = -rangelong;
-//            }
-//            else if (rangelong > 180.0) {
-//                rangelong = 360.0 - rangelong;
-//            }
-//
-//            if (rangelat < 90.0) {
-//                rangelat = -rangelat;
-//            }
-//            else if (rangelat > 90.0) {
-//                rangelat = 180.0 - rangelat;
-//            }
+            final int symAzi = 360 - azi;
+            result[azi][0] = rangelatDeg;
+            result[symAzi][0] = rangelatDeg;
 
-            result[azi][0] = rangelat;
-            result[azi][1] = rangelong;
-
+            if (Math.abs(ratio) > 1.0) {
+                result[azi][1] = normalizedLonDeg;
+                result[symAzi][1] = normalizedLonDeg;
+            }
+            else {
+                final double deltaLon = Math.acos(ratio);
+                result[azi][1] = normalizeLongitudeRad(longitude - deltaLon) * RAD_TO_DEG;
+                result[symAzi][1] = normalizeLongitudeRad(longitude + deltaLon) * RAD_TO_DEG;
+            }
         }
 
         return result;

@@ -46,7 +46,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
-import java.util.Calendar;
 import java.util.Date;
 import java.util.List;
 import java.util.TimeZone;
@@ -150,8 +149,7 @@ public class PassPredictor {
     public Long getDownlinkFreq(final Long freq, final Date date) throws InvalidTleException,
             SatNotFoundException {
         validateData();
-        final SatPos satPos = getSatPos(date);
-        final double rangeRate = satPos.getRangeRate();
+        final double rangeRate = getRangeRate(date);
         return (long)((double)freq * (SPEED_OF_LIGHT - rangeRate * 1000.0) / SPEED_OF_LIGHT);
     }
 
@@ -159,6 +157,34 @@ public class PassPredictor {
             SatNotFoundException {
         this.iterationCount++;
         return sat.getPosition(qth, time);
+    }
+
+    private double getRangeRate(final Date time) {
+        this.iterationCount++;
+        if (sat instanceof AbstractSatellite) {
+            return ((AbstractSatellite)sat).getRangeRate(qth, time.getTime());
+        }
+        return sat.getPosition(qth, time).getRangeRate();
+    }
+
+    private double getElevation(final long timeMillis) {
+        this.iterationCount++;
+        if (sat instanceof AbstractSatellite) {
+            return ((AbstractSatellite)sat).getElevation(qth, timeMillis);
+        }
+        return sat.getPosition(qth, new Date(timeMillis)).getElevation();
+    }
+
+    private void getAzimuthElevation(final long timeMillis, final double[] outAzEl) {
+        this.iterationCount++;
+        if (sat instanceof AbstractSatellite) {
+            ((AbstractSatellite)sat).getAzimuthElevation(qth, timeMillis, outAzEl);
+        }
+        else {
+            final SatPos pos = sat.getPosition(qth, new Date(timeMillis));
+            outAzEl[0] = pos.getAzimuth();
+            outAzEl[1] = pos.getElevation();
+        }
     }
 
     /**
@@ -174,8 +200,7 @@ public class PassPredictor {
     public Long getUplinkFreq(final Long freq, final Date date) throws InvalidTleException,
             SatNotFoundException {
         validateData();
-        final SatPos satPos = getSatPos(date);
-        final double rangeRate = satPos.getRangeRate();
+        final double rangeRate = getRangeRate(date);
         return (long)((double)freq * (SPEED_OF_LIGHT + rangeRate * 1000.0) / SPEED_OF_LIGHT);
     }
 
@@ -204,130 +229,108 @@ public class PassPredictor {
     public SatPassTime nextSatPass(final Date date, final boolean windBack)
             throws InvalidTleException, SatNotFoundException {
 
-        int aosAzimuth;
-        int losAzimuth;
-        double maxElevation = 0;
+        final int aosAzimuth;
+        final int losAzimuth;
+        double maxElevation = 0.0;
         double elevation;
 
         validateData();
 
         String polePassed = DEADSPOT_NONE;
 
-        // get the current position
-        final Calendar cal = Calendar.getInstance(TZ);
-        cal.clear();
-        cal.setTimeInMillis(date.getTime());
+        long currentMillis = date.getTime();
 
         // wind back time 1/4 of an orbit
         if (windBack) {
-            cal.add(Calendar.MINUTE, (int)(-24.0 * 60.0 / meanMotion / 4.0));
+            currentMillis += (long)((int)(-24.0 * 60.0 / meanMotion / 4.0)) * 60_000L;
         }
 
-        SatPos satPos = getSatPos(cal.getTime());
-        SatPos prevPos = satPos;
+        long tcaMillis = currentMillis;
+        elevation = getElevation(currentMillis);
 
         // test for the elevation being above the horizon
-        if (satPos.getElevation() > 0.0) {
+        if (elevation > 0.0) {
 
-            // move time forward in 30 second intervals until the sat goes below
+            // move time forward in 60 second intervals until the sat goes below
             // the horizon
             do {
-                satPos = getPosition(cal, 60);
+                currentMillis += 60_000L;
+                elevation = getElevation(currentMillis);
             }
-            while (satPos.getElevation() > 0.0);
+            while (elevation > 0.0);
 
             // move time forward 3/4 orbit
-            cal.add(Calendar.MINUTE, threeQuarterOrbitMinutes());
+            currentMillis += threeQuarterOrbitMinutes() * 60_000L;
         }
 
         // now find the next time it comes above the horizon
         do {
-            satPos = getPosition(cal, 60);
-            final Date now = cal.getTime();
-            elevation = satPos.getElevation();
+            currentMillis += 60_000L;
+            elevation = getElevation(currentMillis);
             if (elevation > maxElevation) {
                 maxElevation = elevation;
-                tca = now;
+                tcaMillis = currentMillis;
             }
         }
-        while (satPos.getElevation() < 0.0);
+        while (elevation < 0.0);
 
         // refine it to 5 seconds
-        cal.add(Calendar.SECOND, -60);
+        final double[] azEl = new double[2];
+        double prevAzimuth;
+        currentMillis -= 60_000L;
         do {
-            satPos = getPosition(cal, 5);
-            final Date now = cal.getTime();
-            elevation = satPos.getElevation();
+            currentMillis += 5_000L;
+            getAzimuthElevation(currentMillis, azEl);
+            elevation = azEl[1];
             if (elevation > maxElevation) {
                 maxElevation = elevation;
-                tca = now;
+                tcaMillis = currentMillis;
             }
-            prevPos = satPos;
+            prevAzimuth = azEl[0];
         }
-        while (satPos.getElevation() < 0.0);
+        while (elevation < 0.0);
 
-        final Date startDate = satPos.getTime();
-
-        aosAzimuth = (int)((satPos.getAzimuth() / (2.0 * Math.PI)) * 360.0);
+        final long startMillis = currentMillis;
+        aosAzimuth = (int)((azEl[0] / TWOPI) * 360.0);
 
         // now find when it goes below
         do {
-            satPos = getPosition(cal, 30);
-            final Date now = cal.getTime();
-            final String currPolePassed = getPolePassed(prevPos, satPos);
+            currentMillis += 30_000L;
+            getAzimuthElevation(currentMillis, azEl);
+            final String currPolePassed = getPolePassed(prevAzimuth, azEl[0]);
             if (!currPolePassed.equals(DEADSPOT_NONE)) {
                 polePassed = currPolePassed;
             }
-            log.debug("Current pole passed: " + polePassed);
-            elevation = satPos.getElevation();
+            log.debug("Current pole passed: {}", polePassed);
+            elevation = azEl[1];
             if (elevation > maxElevation) {
                 maxElevation = elevation;
-                tca = now;
+                tcaMillis = currentMillis;
             }
-            prevPos = satPos;
+            prevAzimuth = azEl[0];
         }
-        while (satPos.getElevation() > 0.0);
-
-        newTLE = true;
-        validateData();
+        while (elevation > 0.0);
 
         // refine it to 5 seconds
-        cal.add(Calendar.SECOND, -30);
+        currentMillis -= 30_000L;
         do {
-            satPos = getPosition(cal, 5);
-            final Date now = cal.getTime();
-            elevation = satPos.getElevation();
+            currentMillis += 5_000L;
+            getAzimuthElevation(currentMillis, azEl);
+            elevation = azEl[1];
             if (elevation > maxElevation) {
                 maxElevation = elevation;
-                tca = now;
+                tcaMillis = currentMillis;
             }
         }
-        while (satPos.getElevation() > 0.0);
+        while (elevation > 0.0);
 
-        final Date endDate = satPos.getTime();
-        losAzimuth = (int)((satPos.getAzimuth() / (2.0 * Math.PI)) * 360.0);
+        final long endMillis = currentMillis;
+        losAzimuth = (int)((azEl[0] / TWOPI) * 360.0);
+        this.tca = new Date(tcaMillis);
 
-        return new SatPassTime(startDate, endDate, tca, polePassed,
-                aosAzimuth, losAzimuth, (maxElevation / (2.0 * Math.PI)) * 360.0);
+        return new SatPassTime(new Date(startMillis), new Date(endMillis), this.tca, polePassed,
+                aosAzimuth, losAzimuth, (maxElevation / TWOPI) * 360.0);
 
-    }
-
-    /**
-     * Gets satellite position at a specific time with specified time increment.
-     * Internal utility method for pass prediction calculations.
-     *
-     * @param cal the calendar object to advance
-     * @param offSet the time offset in seconds to add to the calendar
-     * @return the calculated satellite position
-     * @throws InvalidTleException if the TLE data becomes invalid during calculation
-     * @throws SatNotFoundException if the satellite cannot be positioned
-     */
-    private SatPos getPosition(final Calendar cal, final int offSet)
-            throws InvalidTleException, SatNotFoundException {
-        SatPos satPos;
-        cal.add(Calendar.SECOND, offSet);
-        satPos = getSatPos(cal.getTime());
-        return satPos;
     }
 
     /**
@@ -403,11 +406,11 @@ public class PassPredictor {
         return (int)(24.0 * 60.0 / tle.getMeanmo() * 0.75);
     }
 
-    private String getPolePassed(final SatPos prevPos, final SatPos satPos) {
+    private String getPolePassed(final double prevAzRad, final double currAzRad) {
         String polePassed = DEADSPOT_NONE;
 
-        final double az1 = prevPos.getAzimuth() / TWOPI * 360.0;
-        final double az2 = satPos.getAzimuth() / TWOPI * 360.0;
+        final double az1 = prevAzRad / TWOPI * 360.0;
+        final double az2 = currAzRad / TWOPI * 360.0;
 
         if (az1 > az2) {
             // we may be moving from 350 or greateer thru north
@@ -461,7 +464,10 @@ public class PassPredictor {
         final long endTime = referenceDate.getTime() + (minutesAfter * 60L * 1000L);
         final long incrementMillis = incrementSeconds * 1000L;
 
-        final List<SatPos> positions = new ArrayList<SatPos>();
+        final int initialCapacity = (incrementMillis > 0 && endTime > trackTime)
+                ? (int)((endTime - trackTime + incrementMillis - 1L) / incrementMillis)
+                : 0;
+        final List<SatPos> positions = new ArrayList<SatPos>(initialCapacity);
         
         // Reuse a single Date object instead of creating new ones
         final Date trackDate = new Date();

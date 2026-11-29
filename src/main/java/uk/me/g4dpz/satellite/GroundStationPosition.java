@@ -48,12 +48,25 @@ package uk.me.g4dpz.satellite;
  * @author Dave Johnson, G4DPZ
  */
 public class GroundStationPosition {
+    private static final double DEG2RAD = 1.745329251994330E-2;
+    private static final double EARTH_RADIUS_KM = 6.378137E3;
+    private static final double FLATTENING_FACTOR = 3.35281066474748E-3;
+    private static final double ONE_MINUS_FLATTENING_SQ =
+            (1.0 - FLATTENING_FACTOR) * (1.0 - FLATTENING_FACTOR);
+
     private double latitude;
     private double longitude;
     private double heightAMSL;
     private double theta;
     private final int[] horizonElevations = new int[36];
     private String name;
+
+    // Precomputed geodetic constants derived from immutable latitude, longitude, and heightAMSL
+    private final double sinLat;
+    private final double cosLat;
+    private final double longitudeRad;
+    private final double achcp;
+    private final double obsPosZ;
 
     /**
      * @param latitude the latitue of the ground station in degrees, North: positive
@@ -62,10 +75,7 @@ public class GroundStationPosition {
      */
     public GroundStationPosition(final double latitude, final double longitude,
             final double heightAMSL) {
-        this.latitude = latitude;
-        this.longitude = longitude;
-        this.heightAMSL = heightAMSL;
-        this.name = "";
+        this(latitude, longitude, heightAMSL, "");
     }
 
     /**
@@ -79,12 +89,28 @@ public class GroundStationPosition {
         this.longitude = longitude;
         this.heightAMSL = heightAMSL;
         this.name = name;
+
+        final double latRad = DEG2RAD * latitude;
+        this.sinLat = Math.sin(latRad);
+        this.cosLat = Math.cos(latRad);
+        this.longitudeRad = DEG2RAD * longitude;
+        final double sinLatSq = this.sinLat * this.sinLat;
+        final double c = 1.0 / Math.sqrt(1.0 + FLATTENING_FACTOR * (FLATTENING_FACTOR - 2.0) * sinLatSq);
+        final double sq = ONE_MINUS_FLATTENING_SQ * c;
+        final double heightKm = heightAMSL / 1000.0;
+        this.achcp = (EARTH_RADIUS_KM * c + heightKm) * this.cosLat;
+        this.obsPosZ = (EARTH_RADIUS_KM * sq + heightKm) * this.sinLat;
     }
 
     /**
      * Default constructor.
      */
     public GroundStationPosition() {
+        this.sinLat = 0.0;
+        this.cosLat = 1.0;
+        this.longitudeRad = 0.0;
+        this.achcp = EARTH_RADIUS_KM;
+        this.obsPosZ = 0.0;
     }
 
     /**
@@ -123,13 +149,40 @@ public class GroundStationPosition {
     }
 
     /**
-     * @return the horizonElevations
-     */
-    /**
      * @return a copy of the horizonElevations array
      */
     public final int[] getHorizonElevations() {
         return horizonElevations.clone();
+    }
+
+    /**
+     * Gets the horizon elevation for a single 10-degree azimuth sector without cloning the array.
+     *
+     * @param sector sector index in the range [0, 35]
+     * @return the horizon elevation in degrees for the sector
+     */
+    public final int getHorizonElevation(final int sector) {
+        return horizonElevations[sector];
+    }
+
+    final double getSinLat() {
+        return sinLat;
+    }
+
+    final double getCosLat() {
+        return cosLat;
+    }
+
+    final double getLongitudeRad() {
+        return longitudeRad;
+    }
+
+    final double getAchcp() {
+        return achcp;
+    }
+
+    final double getObsPosZ() {
+        return obsPosZ;
     }
 
     /**

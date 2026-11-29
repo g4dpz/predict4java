@@ -42,8 +42,6 @@
  */
 package uk.me.g4dpz.satellite;
 
-import org.apache.commons.lang3.StringUtils;
-
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
@@ -117,6 +115,11 @@ public class TLE implements Serializable {
     private static final double ECCN_MULTIPLIER = 1.0e-07;
     private static final double NDDOT_MULTIPLIER = 1.0e-5;
     private static final double BSTAR_MULTIPLIER = 1.0e-5;
+    private static final double[] POW10 = {
+        1.0e0, 1.0e1, 1.0e2, 1.0e3, 1.0e4, 1.0e5, 1.0e6, 1.0e7,
+        1.0e8, 1.0e9, 1.0e10, 1.0e11, 1.0e12, 1.0e13, 1.0e14, 1.0e15
+    };
+    private static final long MAX_EXACT_DOUBLE_INT = (1L << 53) - 1L;
 
     private int catnum;
     private String name;
@@ -197,10 +200,6 @@ public class TLE implements Serializable {
      */
     public TLE(final String[] tle, final boolean nilStart) throws IllegalArgumentException {
 
-        if (nilStart) {
-            tle[0] = tle[0].substring(2);
-        }
-
         if (null == tle) {
             throw new IllegalArgumentException("TLE was null");
         }
@@ -219,50 +218,40 @@ public class TLE implements Serializable {
             lineCount++;
         }
 
-        catnum = Integer.parseInt(StringUtils.strip(tle[1].substring(CATNUM_START, CATNUM_END)));
-        name = tle[0].trim();
-        setnum = Integer.parseInt(StringUtils.strip(tle[1].substring(SETNUM_START, SETNUM_END)));
-        year = Integer.parseInt(StringUtils.strip(tle[1].substring(YEAR_START, YEAR_END)));
-        refepoch = Double.parseDouble(tle[1].substring(EPOCH_START, EPOCH_END));
-        incl = Double.parseDouble(tle[2].substring(INCL_START, INCL_END));
-        raan = Double.parseDouble(tle[2].substring(RAAN_START, RAAN_END));
-        eccn = ECCN_MULTIPLIER * Double.parseDouble(tle[2].substring(ECCN_START, ECCN_END));
-        argper = Double.parseDouble(tle[2].substring(ARGPER_START, ARGPER_END));
-        meanan = Double.parseDouble(tle[2].substring(MEANAN_START, MEANAN_END));
-        meanmo = Double.parseDouble(tle[2].substring(MEANMO_START, MEANMO_END));
-        drag = Double.parseDouble(tle[1].substring(DRAG_START, DRAG_END));
+        final String rawName = nilStart ? tle[0].substring(2) : tle[0];
+        final String line1 = tle[1];
+        final String line2 = tle[2];
 
-        double tempnum = NDDOT_MULTIPLIER * Double.parseDouble(tle[1].substring(NDDOT_START, NDDOT_END));
-        nddot6 = tempnum / Math.pow(10.0, Double.parseDouble(tle[1].substring(NDDOT_EXP_START, NDDOT_EXP_END)));
+        catnum = parseIntField(line1, CATNUM_START, CATNUM_END);
+        name = rawName.trim();
+        setnum = parseIntField(line1, SETNUM_START, SETNUM_END);
+        year = parseIntField(line1, YEAR_START, YEAR_END);
+        refepoch = parseDoubleField(line1, EPOCH_START, EPOCH_END);
+        incl = parseDoubleField(line2, INCL_START, INCL_END);
+        raan = parseDoubleField(line2, RAAN_START, RAAN_END);
+        eccn = ECCN_MULTIPLIER * parseDoubleField(line2, ECCN_START, ECCN_END);
+        argper = parseDoubleField(line2, ARGPER_START, ARGPER_END);
+        meanan = parseDoubleField(line2, MEANAN_START, MEANAN_END);
+        meanmo = parseDoubleField(line2, MEANMO_START, MEANMO_END);
+        drag = parseDoubleField(line1, DRAG_START, DRAG_END);
 
-        tempnum = BSTAR_MULTIPLIER * Double.parseDouble(tle[1].substring(BSTAR_START, BSTAR_END));
-        bstar = tempnum / Math.pow(10.0, Double.parseDouble(tle[1].substring(BSTAR_EXP_START, BSTAR_EXP_END)));
+        double tempnum = NDDOT_MULTIPLIER * parseDoubleField(line1, NDDOT_START, NDDOT_END);
+        nddot6 = tempnum / parsePow10Digit(line1, NDDOT_EXP_START, NDDOT_EXP_END);
 
-        orbitnum = Integer.parseInt(StringUtils.strip(tle[2].substring(ORBITNUM_START, ORBITNUM_END)));
+        tempnum = BSTAR_MULTIPLIER * parseDoubleField(line1, BSTAR_START, BSTAR_END);
+        bstar = tempnum / parsePow10Digit(line1, BSTAR_EXP_START, BSTAR_EXP_END);
 
-        /* reassign the values to thse which get used in calculations */
-        epoch = (1000.0 * getYear()) + getRefepoch();
+        orbitnum = parseIntField(line2, ORBITNUM_START, ORBITNUM_END);
+
+        /* reassign the values to those which get used in calculations */
+        epoch = (1000.0 * year) + refepoch;
 
         xndt2o = drag;
-
-        double temp = incl;
-        temp *= DEG2RAD;
-        xincl = temp;
-
-        temp = raan;
-        temp *= DEG2RAD;
-        xnodeo = temp;
-
+        xincl = incl * DEG2RAD;
+        xnodeo = raan * DEG2RAD;
         eo = eccn;
-
-        temp = argper;
-        temp *= DEG2RAD;
-        omegao = temp;
-
-        temp = meanan;
-        temp *= DEG2RAD;
-        xmo = temp;
-
+        omegao = argper * DEG2RAD;
+        xmo = meanan * DEG2RAD;
         xno = meanmo;
 
         /* Preprocess tle set */
@@ -270,21 +259,119 @@ public class TLE implements Serializable {
         preProcessTLESet();
     }
 
+    private static int parseIntField(final String s, final int start, final int end) {
+        int i = start;
+        int j = end;
+        while (i < j && s.charAt(i) <= ' ') {
+            i++;
+        }
+        while (j > i && s.charAt(j - 1) <= ' ') {
+            j--;
+        }
+        if (i >= j) {
+            return Integer.parseInt(s.substring(start, end).trim());
+        }
+        boolean negative = false;
+        final char first = s.charAt(i);
+        if (first == '-') {
+            negative = true;
+            i++;
+        }
+        else if (first == '+') {
+            i++;
+        }
+        if (i >= j || j - i > 9) {
+            return Integer.parseInt(s.substring(start, end).trim());
+        }
+        int result = 0;
+        for (int k = i; k < j; k++) {
+            final int d = s.charAt(k) - '0';
+            if (d < 0 || d > 9) {
+                return Integer.parseInt(s.substring(start, end).trim());
+            }
+            result = result * 10 + d;
+        }
+        return negative ? -result : result;
+    }
+
+    private static double parseDoubleField(final String s, final int start, final int end) {
+        int i = start;
+        int j = end;
+        while (i < j && s.charAt(i) <= ' ') {
+            i++;
+        }
+        while (j > i && s.charAt(j - 1) <= ' ') {
+            j--;
+        }
+        if (i >= j) {
+            return Double.parseDouble(s.substring(start, end));
+        }
+        boolean negative = false;
+        final char first = s.charAt(i);
+        if (first == '-') {
+            negative = true;
+            i++;
+        }
+        else if (first == '+') {
+            i++;
+        }
+        long mantissa = 0L;
+        int fracDigits = 0;
+        boolean seenDot = false;
+        boolean seenDigit = false;
+        for (int k = i; k < j; k++) {
+            final char c = s.charAt(k);
+            if (c >= '0' && c <= '9') {
+                seenDigit = true;
+                final int d = c - '0';
+                if (mantissa > (MAX_EXACT_DOUBLE_INT - d) / 10L) {
+                    return Double.parseDouble(s.substring(start, end));
+                }
+                mantissa = mantissa * 10L + d;
+                if (seenDot) {
+                    fracDigits++;
+                }
+            }
+            else if (c == '.' && !seenDot) {
+                seenDot = true;
+            }
+            else {
+                return Double.parseDouble(s.substring(start, end));
+            }
+        }
+        if (!seenDigit || fracDigits >= POW10.length) {
+            return Double.parseDouble(s.substring(start, end));
+        }
+        final double value = fracDigits == 0 ? (double)mantissa : (double)mantissa / POW10[fracDigits];
+        return negative ? -value : value;
+    }
+
+    private static double parsePow10Digit(final String s, final int start, final int end) {
+        if (end - start == 1) {
+            final char c = s.charAt(start);
+            if (c >= '0' && c <= '9') {
+                return POW10[c - '0'];
+            }
+        }
+        return Math.pow(10.0, Double.parseDouble(s.substring(start, end)));
+    }
+
     /**
      *
      */
-    private synchronized void preProcessTLESet() {
+    private void preProcessTLESet() {
         double temp;
         temp = TWO_PI / MINS_PERDAY / MINS_PERDAY;
         xno = xno * temp * MINS_PERDAY;
         xndt2o *= temp;
 
         double dd1 = XKE / xno;
-        final double a1 = Math.pow(dd1, TWO_THIRDS);
+        final double cbrtDd1 = Math.cbrt(dd1);
+        final double a1 = cbrtDd1 * cbrtDd1;
         final double r1 = Math.cos(xincl);
         dd1 = 1.0 - eo * eo;
         temp = CK2 * 1.5f * (r1 * r1 * 3.0 - 1.0)
-                / Math.pow(dd1, 1.5);
+                / (dd1 * Math.sqrt(dd1));
         final double del1 = temp / (a1 * a1);
         final double ao = a1
                 * (1.0 - del1

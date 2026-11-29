@@ -43,7 +43,6 @@
 package uk.me.g4dpz.satellite;
 
 import java.io.Serializable;
-import java.util.Calendar;
 import java.util.Date;
 import java.util.TimeZone;
 
@@ -54,7 +53,8 @@ abstract class AbstractSatellite implements Satellite, Serializable {
     private static final double DEG2RAD = 1.745329251994330E-2;
 
     static final double TWO_PI = Math.PI * 2.0;
-    private static final double EPSILON = 1.0E-12;
+    private static final double RAD2DEG = 360.0 / TWO_PI;
+    static final double EPSILON = 1.0E-12;
     protected static final double TWO_THIRDS = 2.0 / 3.0;
     protected static final double EARTH_RADIUS_KM = 6.378137E3;
     protected static final double XKE = 7.43669161E-2;
@@ -65,7 +65,12 @@ abstract class AbstractSatellite implements Satellite, Serializable {
     private static final double MINS_PER_DAY = 1.44E3;
     private static final double PI_OVER_TWO = Math.PI / 2.0;
     private static final double SECS_PER_DAY = 8.6400E4;
+    private static final double MILLIS_PER_DAY = 8.6400E7;
+    /** Unix timestamp in milliseconds for 1979-12-31 00:00:00.000 UTC (SGP4 daynum 0). */
+    private static final long SGP4_EPOCH_MILLIS = 315446400000L;
     private static final double FLATTENING_FACTOR = 3.35281066474748E-3;
+    private static final double E2 = FLATTENING_FACTOR * (2.0 - FLATTENING_FACTOR);
+    private static final double VEL_SCALE = EARTH_RADIUS_KM * MINS_PER_DAY / SECS_PER_DAY;
 
     protected static final double CK4 = 6.209887E-7;
     protected static final double EARTH_GRAVITATIONAL_CONSTANT = 3.986008E5;
@@ -106,7 +111,7 @@ abstract class AbstractSatellite implements Satellite, Serializable {
     private SatPos satPos;
 
     /** The time at which we do all the calculations. */
-    static final TimeZone TZ = TimeZone.getTimeZone("UTC:UTC");
+    static final TimeZone TZ = TimeZone.getTimeZone("UTC");
 
     private final double julEpoch;
     
@@ -129,7 +134,7 @@ abstract class AbstractSatellite implements Satellite, Serializable {
     }
 
     @Override
-    public final synchronized TLE getTLE() {
+    public final TLE getTLE() {
         return tle;
     }
 
@@ -186,21 +191,13 @@ abstract class AbstractSatellite implements Satellite, Serializable {
     }
 
     /**
-     * Read the system clock and return the number of days since 31Dec79 00:00:00 UTC (daynum 0).
+     * Return the number of days since 31Dec79 00:00:00 UTC (daynum 0) for a Unix timestamp in ms.
      *
-     * @param date the date we wan to get the offset for
+     * @param timeMillis Unix epoch time in milliseconds
      * @return the number of days offset
      */
-    private static double calcCurrentDaynum(final Date date) {
-
-        final long now = date.getTime();
-
-        final Calendar sgp4Epoch = Calendar.getInstance(TZ);
-        sgp4Epoch.clear();
-        sgp4Epoch.set(1979, Calendar.DECEMBER, 31, 0, 0, 0);
-        final long then = sgp4Epoch.getTimeInMillis();
-        final long millis = now - then;
-        return millis / 1000.0 / 60.0 / 60.0 / 24.0;
+    private static double calcCurrentDaynum(final long timeMillis) {
+        return (timeMillis - SGP4_EPOCH_MILLIS) / MILLIS_PER_DAY;
     }
 
     /**
@@ -310,24 +307,28 @@ abstract class AbstractSatellite implements Satellite, Serializable {
     }
 
     /**
-     * Calculate the geodetic position of an object given its ECI position pos and time. It is
+     * Calculate the geodetic position of an object given its ECI position pos and GMST. It is
      * intended to be used to determine the ground track of a satellite. The calculations assume the
      * earth to be an oblate spheroid as defined in WGS '72.
      *
      * Reference: The 1992 Astronomical Almanac, page K12.
      *
-     * @param time the time
+     * @param gmst Greenwich Mean Sidereal Time in radians
      * @param positionVector the position
      * @param satellitePosition the satellite position
      */
-    private void calculateLatLonAlt(final double time,
+    private void calculateLatLonAltFromGmst(final double gmst,
             final Vector4 positionVector, final SatPos satellitePosition) {
 
-        satPos.setTheta(Math.atan2(position.getY(), position.getX()));
-        satPos.setLongitude(AbstractSatellite.mod2PI(satPos.getTheta() - AbstractSatellite.thetaGJD(time)));
-        final double r = Math.sqrt(AbstractSatellite.sqr(position.getX()) + AbstractSatellite.sqr(position.getY()));
-        final double e2 = FLATTENING_FACTOR * (2.0 - FLATTENING_FACTOR);
-        satPos.setLatitude(Math.atan2(position.getZ(), r));
+        final double posX = positionVector.getX();
+        final double posY = positionVector.getY();
+        final double posZ = positionVector.getZ();
+
+        final double theta = Math.atan2(posY, posX);
+        satellitePosition.setTheta(theta);
+        satellitePosition.setLongitude(AbstractSatellite.mod2PI(theta - gmst));
+        final double r = Math.sqrt(posX * posX + posY * posY);
+        double lat = Math.atan2(posZ, r);
 
         double phi;
         double c;
@@ -335,24 +336,22 @@ abstract class AbstractSatellite implements Satellite, Serializable {
         boolean converged;
 
         do {
-            phi = satPos.getLatitude();
-            c = AbstractSatellite.invert(Math.sqrt(1.0 - e2 * AbstractSatellite.sqr(Math.sin(phi))));
-            satPos.setLatitude(Math.atan2(position.getZ() + EARTH_RADIUS_KM * c * e2
-                    * Math.sin(phi), r));
+            phi = lat;
+            final double sinPhi = Math.sin(phi);
+            c = 1.0 / Math.sqrt(1.0 - E2 * sinPhi * sinPhi);
+            lat = Math.atan2(posZ + EARTH_RADIUS_KM * c * E2 * sinPhi, r);
 
-            converged = Math.abs(satPos.getLatitude() - phi) < EPSILON;
+            converged = Math.abs(lat - phi) < EPSILON;
 
         }
         while (i++ < 10 && !converged);
 
-        satPos.setAltitude(r / Math.cos(satPos.getLatitude()) - EARTH_RADIUS_KM * c);
+        satellitePosition.setAltitude(r / Math.cos(lat) - EARTH_RADIUS_KM * c);
 
-        double temp = satPos.getLatitude();
-
-        if (temp > PI_OVER_TWO) {
-            temp -= TWO_PI;
-            satPos.setLatitude(temp);
+        if (lat > PI_OVER_TWO) {
+            lat -= TWO_PI;
         }
+        satellitePosition.setLatitude(lat);
     }
 
     /**
@@ -366,7 +365,7 @@ abstract class AbstractSatellite implements Satellite, Serializable {
         /* Converts the satellite'S position and velocity */
         /* vectors from normalized values to km and km/sec */
         AbstractSatellite.scaleVector(EARTH_RADIUS_KM, pos);
-        AbstractSatellite.scaleVector(EARTH_RADIUS_KM * MINS_PER_DAY / SECS_PER_DAY, vel);
+        vel.multiply(VEL_SCALE);
     }
 
     /**
@@ -381,7 +380,7 @@ abstract class AbstractSatellite implements Satellite, Serializable {
         /* This is the stuff we need to do repetitively while tracking. */
         satPos = new SatPos();
 
-        julUTC = AbstractSatellite.calcCurrentDaynum(date) + 2444238.5;
+        julUTC = AbstractSatellite.calcCurrentDaynum(date.getTime()) + 2444238.5;
 
         /* Convert satellite'S epoch time to Julian */
         /* and calculate time since epoch in minutes */
@@ -398,16 +397,14 @@ abstract class AbstractSatellite implements Satellite, Serializable {
         /* Scale position and velocity vectors to km and km/sec */
         AbstractSatellite.convertSatState(position, velocity);
 
-        /* Calculate velocity of satellite */
-
-        AbstractSatellite.magnitude(velocity);
+        final double gmst = AbstractSatellite.thetaGJD(julUTC);
 
         // /** All angles in rads. Distance in km. Velocity in km/S **/
         // /* Calculate satellite Azi, Ele, Range and Range-rate */
-        calculateObs(julUTC, position, velocity, gsPos, squintVector);
+        calculateObsFromGmst(gmst, position, velocity, gsPos, squintVector);
         /* Calculate satellite Lat North, Lon East and Alt. */
 
-        calculateLatLonAlt(julUTC, position, satPos);
+        calculateLatLonAltFromGmst(gmst, position, satPos);
 
         satPos.setTime(date);
 
@@ -415,6 +412,151 @@ abstract class AbstractSatellite implements Satellite, Serializable {
         satPos.setEclipseDepth(eclipseDepth);
 
         return satPos;
+    }
+
+    /**
+     * Fast elevation-only calculation for pass search loops (skips lat/lon/alt, eclipse, velocity,
+     * azimuth, and SatPos/Date allocations).
+     *
+     * @param gsPos the ground station position
+     * @param timeMillis Unix timestamp in milliseconds
+     * @return topocentric elevation in radians
+     */
+    synchronized double getElevation(final GroundStationPosition gsPos, final long timeMillis) {
+        satPos = null;
+        julUTC = AbstractSatellite.calcCurrentDaynum(timeMillis) + 2444238.5;
+        final double tsince = (julUTC - julEpoch) * MINS_PER_DAY;
+
+        if (tle.isDeepspace()) {
+            calculateSDP4(tsince);
+        }
+        else {
+            calculateSGP4(tsince);
+        }
+
+        final double posX = position.getX() * EARTH_RADIUS_KM;
+        final double posY = position.getY() * EARTH_RADIUS_KM;
+        final double posZ = position.getZ() * EARTH_RADIUS_KM;
+
+        final double gmst = AbstractSatellite.thetaGJD(julUTC);
+        final double theta = AbstractSatellite.mod2PI(gmst + gsPos.getLongitudeRad());
+        final double cosTheta = Math.cos(theta);
+        final double sinTheta = Math.sin(theta);
+
+        final double achcp = gsPos.getAchcp();
+        final double rx = posX - achcp * cosTheta;
+        final double ry = posY - achcp * sinTheta;
+        final double rz = posZ - gsPos.getObsPosZ();
+
+        final double rangeMag = Math.sqrt(rx * rx + ry * ry + rz * rz);
+        final double sinLat = gsPos.getSinLat();
+        final double cosLat = gsPos.getCosLat();
+        final double topZ = cosLat * cosTheta * rx + cosLat * sinTheta * ry + sinLat * rz;
+        return Math.asin(topZ / rangeMag);
+    }
+
+    /**
+     * Fast azimuth and elevation calculation for pass search loops (skips lat/lon/alt, eclipse,
+     * velocity, and SatPos/Date allocations).
+     *
+     * @param gsPos the ground station position
+     * @param timeMillis Unix timestamp in milliseconds
+     * @param outAzEl 2-element output array receiving [azimuthRad, elevationRad]
+     */
+    synchronized void getAzimuthElevation(final GroundStationPosition gsPos, final long timeMillis,
+            final double[] outAzEl) {
+        satPos = null;
+        julUTC = AbstractSatellite.calcCurrentDaynum(timeMillis) + 2444238.5;
+        final double tsince = (julUTC - julEpoch) * MINS_PER_DAY;
+
+        if (tle.isDeepspace()) {
+            calculateSDP4(tsince);
+        }
+        else {
+            calculateSGP4(tsince);
+        }
+
+        final double posX = position.getX() * EARTH_RADIUS_KM;
+        final double posY = position.getY() * EARTH_RADIUS_KM;
+        final double posZ = position.getZ() * EARTH_RADIUS_KM;
+
+        final double gmst = AbstractSatellite.thetaGJD(julUTC);
+        final double theta = AbstractSatellite.mod2PI(gmst + gsPos.getLongitudeRad());
+        final double cosTheta = Math.cos(theta);
+        final double sinTheta = Math.sin(theta);
+
+        final double achcp = gsPos.getAchcp();
+        final double rx = posX - achcp * cosTheta;
+        final double ry = posY - achcp * sinTheta;
+        final double rz = posZ - gsPos.getObsPosZ();
+
+        final double rangeMag = Math.sqrt(rx * rx + ry * ry + rz * rz);
+        final double sinLat = gsPos.getSinLat();
+        final double cosLat = gsPos.getCosLat();
+        final double topS = sinLat * cosTheta * rx + sinLat * sinTheta * ry - cosLat * rz;
+        final double topE = -sinTheta * rx + cosTheta * ry;
+        final double topZ = cosLat * cosTheta * rx + cosLat * sinTheta * ry + sinLat * rz;
+
+        double azim = Math.atan(-topE / topS);
+        if (topS > 0.0) {
+            azim += Math.PI;
+        }
+        if (azim < 0.0) {
+            azim += TWO_PI;
+        }
+
+        outAzEl[0] = azim;
+        outAzEl[1] = Math.asin(topZ / rangeMag);
+    }
+
+    /**
+     * Fast range-rate calculation for Doppler frequency corrections (skips lat/lon/alt, eclipse,
+     * azimuth/elevation trig, and SatPos/Date allocations).
+     *
+     * @param gsPos the ground station position
+     * @param timeMillis Unix timestamp in milliseconds
+     * @return range rate in km/s
+     */
+    synchronized double getRangeRate(final GroundStationPosition gsPos, final long timeMillis) {
+        satPos = null;
+        julUTC = AbstractSatellite.calcCurrentDaynum(timeMillis) + 2444238.5;
+        final double tsince = (julUTC - julEpoch) * MINS_PER_DAY;
+
+        if (tle.isDeepspace()) {
+            calculateSDP4(tsince);
+        }
+        else {
+            calculateSGP4(tsince);
+        }
+
+        final double posX = position.getX() * EARTH_RADIUS_KM;
+        final double posY = position.getY() * EARTH_RADIUS_KM;
+        final double posZ = position.getZ() * EARTH_RADIUS_KM;
+
+        final double velX = velocity.getX() * VEL_SCALE;
+        final double velY = velocity.getY() * VEL_SCALE;
+        final double velZ = velocity.getZ() * VEL_SCALE;
+
+        final double gmst = AbstractSatellite.thetaGJD(julUTC);
+        final double theta = AbstractSatellite.mod2PI(gmst + gsPos.getLongitudeRad());
+        final double cosTheta = Math.cos(theta);
+        final double sinTheta = Math.sin(theta);
+
+        final double achcp = gsPos.getAchcp();
+        final double obsX = achcp * cosTheta;
+        final double obsY = achcp * sinTheta;
+        final double obsZ = gsPos.getObsPosZ();
+
+        final double rx = posX - obsX;
+        final double ry = posY - obsY;
+        final double rz = posZ - obsZ;
+        final double rangeMag = Math.sqrt(rx * rx + ry * ry + rz * rz);
+
+        final double rgvelX = velX - (-MFACTOR * obsY);
+        final double rgvelY = velY - (MFACTOR * obsX);
+        final double rgvelZ = velZ;
+
+        return (rx * rgvelX + ry * rgvelY + rz * rgvelZ) / rangeMag;
     }
 
     /**
@@ -432,95 +574,59 @@ abstract class AbstractSatellite implements Satellite, Serializable {
     }
 
     /**
-     * Calculate_User_PosVel() passes the user'S observer position and the time of interest and
-     * returns the ECI position and velocity of the observer. The velocity calculation assumes the
-     * observer position is stationary relative to the earth'S surface.
-     *
-     * Reference: The 1992 Astronomical Almanac, page K11.
-     *
-     * @param time the time
-     * @param gsPos the ground station position
-     * @param obsPos the position of the observer
-     * @param obsVel the velocity of the observer
-     */
-    private static void calculateUserPosVel(final double time,
-            final GroundStationPosition gsPos, final Vector4 obsPos, final Vector4 obsVel) {
-
-        gsPos.setTheta(AbstractSatellite.mod2PI(AbstractSatellite.thetaGJD(time) + DEG2RAD
-                * gsPos.getLongitude()));
-        
-        final double sinLat = Math.sin(DEG2RAD * gsPos.getLatitude());
-        final double cosLat = Math.cos(DEG2RAD * gsPos.getLatitude());
-        final double sinLatSq = sinLat * sinLat;
-        
-        final double c = AbstractSatellite.invert(Math.sqrt(1.0 + FLATTENING_FACTOR * (FLATTENING_FACTOR - 2) * sinLatSq));
-        final double sq = AbstractSatellite.sqr(1.0 - FLATTENING_FACTOR) * c;
-        final double achcp = (EARTH_RADIUS_KM * c + gsPos.getHeightAMSL() / 1000.0) * cosLat;
-        
-        final double cosTheta = Math.cos(gsPos.getTheta());
-        final double sinTheta = Math.sin(gsPos.getTheta());
-        
-        obsPos.setXYZ(achcp * cosTheta,
-                achcp * sinTheta,
-                (EARTH_RADIUS_KM * sq + gsPos.getHeightAMSL() / 1000.0) * sinLat);
-        obsVel.setXYZ(-MFACTOR * obsPos.getY(),
-                MFACTOR * obsPos.getX(),
-                0);
-        AbstractSatellite.magnitude(obsPos);
-        AbstractSatellite.magnitude(obsVel);
-    }
-
-    /**
-     * The procedures Calculate_Obs and Calculate_RADec calculate thetopocentric coordinates of the
+     * The procedures Calculate_Obs and Calculate_RADec calculate the topocentric coordinates of the
      * object with ECI position, {pos}, and velocity, {vel}, from location {geodetic} at {time}. The
      * {obs_set} returned for Calculate_Obs consists of azimuth, elevation, range, and range rate
      * (in that order) with units of radians, radians, kilometers, and kilometers/second,
-     * respectively. The WGS '72 geoid is used and the effect of atmospheric refraction (under
-     * standard temperature and pressure) is incorporated into the elevation calculation; the effect
-     * of atmospheric refraction on range and range rate has not yet been quantified.
+     * respectively.
      *
-     * The {obs_set} for Calculate_RADec consists of right ascension and declination (in that order)
-     * in radians. Again, calculations are based ontopocentric position using the WGS '72 geoid and
-     * incorporating atmospheric refraction.
-     *
-     * @param julianUTC Julian date of UTC
+     * @param gmst Greenwich Mean Sidereal Time in radians
      * @param positionVector the position vector
      * @param velocityVector the velocity vector
-     * @param gsPos the ground tstation position
+     * @param gsPos the ground station position
      * @param squintVector the squint vector
-     *
      */
-    private void calculateObs(final double julianUTC,
+    private void calculateObsFromGmst(final double gmst,
             final Vector4 positionVector, final Vector4 velocityVector, final GroundStationPosition gsPos,
             final Vector4 squintVector) {
 
-        AbstractSatellite.calculateUserPosVel(julianUTC, gsPos, obsPos, obsVel);
+        final double theta = AbstractSatellite.mod2PI(gmst + gsPos.getLongitudeRad());
+        gsPos.setTheta(theta);
 
-        range.setXYZ(positionVector.getX() - obsPos.getX(),
-                positionVector.getY() - obsPos.getY(),
-                positionVector.getZ() - obsPos.getZ());
+        final double cosTheta = Math.cos(theta);
+        final double sinTheta = Math.sin(theta);
+        final double achcp = gsPos.getAchcp();
+
+        final double obsX = achcp * cosTheta;
+        final double obsY = achcp * sinTheta;
+        final double obsZ = gsPos.getObsPosZ();
+        obsPos.setXYZ(obsX, obsY, obsZ);
+
+        final double obsVelX = -MFACTOR * obsY;
+        final double obsVelY = MFACTOR * obsX;
+        obsVel.setXYZ(obsVelX, obsVelY, 0.0);
+
+        final double rx = positionVector.getX() - obsX;
+        final double ry = positionVector.getY() - obsY;
+        final double rz = positionVector.getZ() - obsZ;
+        range.setXYZ(rx, ry, rz);
 
         /* Save these values globally for calculating squint angles later... */
+        squintVector.setXYZ(rx, ry, rz);
 
-        squintVector.setXYZ(range.getX(),
-                range.getY(),
-                range.getZ());
+        final double rgvelX = velocityVector.getX() - obsVelX;
+        final double rgvelY = velocityVector.getY() - obsVelY;
+        final double rgvelZ = velocityVector.getZ();
+        rgvel.setXYZ(rgvelX, rgvelY, rgvelZ);
 
-        rgvel.setXYZ(velocityVector.getX() - obsVel.getX(),
-                velocityVector.getY() - obsVel.getY(),
-                velocityVector.getZ() - obsVel.getZ());
+        final double rangeMag = Math.sqrt(rx * rx + ry * ry + rz * rz);
+        range.setW(rangeMag);
 
-        AbstractSatellite.magnitude(range);
-
-        final double sinLat = Math.sin(DEG2RAD * gsPos.getLatitude());
-        final double cosLat = Math.cos(DEG2RAD * gsPos.getLatitude());
-        final double sinTheta = Math.sin(gsPos.getTheta());
-        final double cosTheta = Math.cos(gsPos.getTheta());
-        final double topS = sinLat * cosTheta * range.getX() + sinLat * sinTheta
-                * range.getY() - cosLat * range.getZ();
-        final double topE = -sinTheta * range.getX() + cosTheta * range.getY();
-        final double topZ = cosLat * cosTheta * range.getX() + cosLat * sinTheta
-                * range.getY() + sinLat * range.getZ();
+        final double sinLat = gsPos.getSinLat();
+        final double cosLat = gsPos.getCosLat();
+        final double topS = sinLat * cosTheta * rx + sinLat * sinTheta * ry - cosLat * rz;
+        final double topE = -sinTheta * rx + cosTheta * ry;
+        final double topZ = cosLat * cosTheta * rx + cosLat * sinTheta * ry + sinLat * rz;
         double azim = Math.atan(-topE / topS);
 
         if (topS > 0.0) {
@@ -531,21 +637,21 @@ abstract class AbstractSatellite implements Satellite, Serializable {
             azim = azim + TWO_PI;
         }
 
+        final double elev = Math.asin(topZ / rangeMag);
         satPos.setAzimuth(azim);
-        satPos.setElevation(Math.asin(topZ / range.getW()));
-        satPos.setRange(range.getW());
-        satPos.setRangeRate(AbstractSatellite.dot(range, rgvel) / range.getW());
+        satPos.setElevation(elev);
+        satPos.setRange(rangeMag);
+        satPos.setRangeRate((rx * rgvelX + ry * rgvelY + rz * rgvelZ) / rangeMag);
 
-        final int sector = (int)(satPos.getAzimuth() / TWO_PI
-                * 360.0 / 10.0);
+        final int sector = (int)(azim * (RAD2DEG / 10.0));
         
-        double elevation = (satPos.getElevation() / TWO_PI) * 360.0;
+        double elevationDeg = elev * RAD2DEG;
         
-        if (elevation > 0.0 && elevation > 90) {
-            elevation = 180 - elevation;
+        if (elevationDeg > 0.0 && elevationDeg > 90.0) {
+            elevationDeg = 180.0 - elevationDeg;
         }
 
-        satPos.setAboveHorizon(elevation - gsPos.getHorizonElevations()[sector] > EPSILON);
+        satPos.setAboveHorizon(elevationDeg - gsPos.getHorizonElevation(sector) > EPSILON);
     }
 
     /**
@@ -568,8 +674,8 @@ abstract class AbstractSatellite implements Satellite, Serializable {
                 lin = 180.0 - lin;
             }
 
-            final double sma = 331.25 * Math.exp(Math.log(1440.0 / tle.getMeanmo())
-                    * (2.0 / 3.0));
+            final double cbrtPeriod = Math.cbrt(1440.0 / tle.getMeanmo());
+            final double sma = 331.25 * cbrtPeriod * cbrtPeriod;
             final double apogee = sma * (1.0 + tle.getEccn()) - EARTH_RADIUS_KM;
 
             return Math.acos(EARTH_RADIUS_KM
@@ -608,7 +714,9 @@ abstract class AbstractSatellite implements Satellite, Serializable {
                 s4 = perigee - 78.0;
             }
 
-            qoms24 = Math.pow((120 - s4) / EARTH_RADIUS_KM, 4);
+            final double t = (120.0 - s4) / EARTH_RADIUS_KM;
+            final double t2 = t * t;
+            qoms24 = t2 * t2;
             s4 = s4 / EARTH_RADIUS_KM + 1.0;
         }
     }
@@ -786,26 +894,41 @@ abstract class AbstractSatellite implements Satellite, Serializable {
 
         boolean converged = false;
         int i = 0;
+        double currentEpw = temp[2];
+        double sinEpw;
+        double cosEpw;
+        double t3;
+        double t4;
+        double t5;
+        double t6;
 
         do {
-            temp[7] = Math.sin(temp[2]);
-            temp[8] = Math.cos(temp[2]);
-            temp[3] = axn * temp[7];
-            temp[4] = ayn * temp[8];
-            temp[5] = axn * temp[8];
-            temp[6] = ayn * temp[7];
-            final double epw = (capu - temp[4] + temp[3] - temp[2])
-                    / (1.0 - temp[5] - temp[6]) + temp[2];
+            sinEpw = Math.sin(currentEpw);
+            cosEpw = Math.cos(currentEpw);
+            t3 = axn * sinEpw;
+            t4 = ayn * cosEpw;
+            t5 = axn * cosEpw;
+            t6 = ayn * sinEpw;
+            final double epw = (capu - t4 + t3 - currentEpw)
+                    / (1.0 - t5 - t6) + currentEpw;
 
-            if (Math.abs(epw - temp[2]) <= EPSILON) {
+            if (Math.abs(epw - currentEpw) <= EPSILON) {
                 converged = true;
             }
             else {
-                temp[2] = epw;
+                currentEpw = epw;
             }
 
         }
         while (i++ < 10 && !converged);
+
+        temp[2] = currentEpw;
+        temp[3] = t3;
+        temp[4] = t4;
+        temp[5] = t5;
+        temp[6] = t6;
+        temp[7] = sinEpw;
+        temp[8] = cosEpw;
     }
 
     /**
@@ -822,7 +945,7 @@ abstract class AbstractSatellite implements Satellite, Serializable {
         satPos = new SatPos();
 
         // Date/time for which the satellite position and velocity are calculated
-        julUTC = AbstractSatellite.calcCurrentDaynum(date) + 2444238.5;
+        julUTC = AbstractSatellite.calcCurrentDaynum(date.getTime()) + 2444238.5;
 
         // Calculate time since epoch in minutes
 
@@ -839,9 +962,6 @@ abstract class AbstractSatellite implements Satellite, Serializable {
         // Scale position and velocity vectors to km and km/s
         AbstractSatellite.convertSatState(position, velocity);
 
-        // Calculate the magnitude of the velocity of satellite
-        AbstractSatellite.magnitude(velocity);
-
         satPos.setEclipsed(isEclipsed());
         satPos.setEclipseDepth(eclipseDepth);
 
@@ -856,7 +976,7 @@ abstract class AbstractSatellite implements Satellite, Serializable {
      */
     @Override
     public synchronized SatPos calculateSatelliteGroundTrack() {
-        calculateLatLonAlt(julUTC, position, this.satPos);
+        calculateLatLonAltFromGmst(AbstractSatellite.thetaGJD(julUTC), position, this.satPos);
 
         return this.satPos;
     }
@@ -875,7 +995,7 @@ abstract class AbstractSatellite implements Satellite, Serializable {
     public synchronized SatPos calculateSatPosForGroundStation(final GroundStationPosition gsPos) {
         // All angles in rads. Distance in km. Velocity in km/s
         // Calculate satellite Azi, Ele, Range and Range-rate
-        calculateObs(julUTC, position, velocity, gsPos, squintVector);
+        calculateObsFromGmst(AbstractSatellite.thetaGJD(julUTC), position, velocity, gsPos, squintVector);
 
         return this.satPos;
     }
@@ -889,56 +1009,61 @@ abstract class AbstractSatellite implements Satellite, Serializable {
      */
     private boolean isEclipsed() {
 
-        final Vector4 sunVector = calculateSunVector();
-
-        /* Calculates stellite's eclipse status and depth */
-
-        /* Determine partial eclipse */
-
-        final double sdEarth = Math.asin(EARTH_RADIUS / position.w);
-        final Vector4 rho = Vector4.subtract(sunVector, position);
-        final double sdSun = Math.asin(SOLAR_RADIUS / rho.w);
-        final Vector4 earth = Vector4.scalarMultiply(position, -1);
-        final double delta = Vector4.angle(sunVector, earth);
-        eclipseDepth = sdEarth - sdSun - delta;
-
-        return sdEarth >= sdSun && eclipseDepth >= 0;
-    }
-
-    private Vector4 calculateSunVector() {
-
         final double mjd = julUTC - 2415020.0;
-        final double year = 1900 + mjd / 365.25;
+        final double year = 1900.0 + mjd / 365.25;
         final double solTime = (mjd + deltaEt(year) / SECS_PER_DAY) / 36525.0;
+        final double solTimeSq = solTime * solTime;
 
         final double m = radians(
                 AbstractSatellite.modulus(358.47583 + AbstractSatellite.modulus(35999.04975 * solTime, 360.0)
-                        - (0.000150 + 0.0000033 * solTime) * AbstractSatellite.sqr(solTime), 360.0)
+                        - (0.000150 + 0.0000033 * solTime) * solTimeSq, 360.0)
                 );
         final double l = radians(
                 AbstractSatellite.modulus(279.69668 + AbstractSatellite.modulus(36000.76892 * solTime, 360.0)
-                        + 0.0003025 * AbstractSatellite.sqr(solTime), 360.0)
+                        + 0.0003025 * solTimeSq, 360.0)
                 );
         final double e = 0.01675104 - (0.0000418 + 0.000000126 * solTime) * solTime;
         final double c = radians(
                 (1.919460
                         - (0.004789 + 0.000014 * solTime) * solTime) * Math.sin(m)
-                        + (0.020094 - 0.000100 * solTime) * Math.sin(2 * m)
-                        + 0.000293 * Math.sin(3 * m)
+                        + (0.020094 - 0.000100 * solTime) * Math.sin(2.0 * m)
+                        + 0.000293 * Math.sin(3.0 * m)
                 );
         final double o = radians(AbstractSatellite.modulus(259.18 - 1934.142 * solTime, 360.0));
         final double lsa = AbstractSatellite.modulus(l + c - radians(0.00569 - 0.00479 * Math.sin(o)), TWO_PI);
         final double nu = AbstractSatellite.modulus(m + c, TWO_PI);
-        double r = 1.0000002 * (1.0 - AbstractSatellite.sqr(e)) / (1.0 + e * Math.cos(nu));
+        final double r = ASTRONOMICAL_UNIT * (1.0000002 * (1.0 - e * e) / (1.0 + e * Math.cos(nu)));
         final double eps =
                 radians(
                     23.452294
                             - (0.0130125 + (0.00000164 - 0.000000503 * solTime) * solTime) * solTime
                             + 0.00256 * Math.cos(o)
                     );
-        r = ASTRONOMICAL_UNIT * r;
 
-        return new Vector4(r, r * Math.cos(lsa), r * Math.sin(lsa) * Math.cos(eps), r * Math.sin(lsa) * Math.sin(eps));
+        final double rSinLsa = r * Math.sin(lsa);
+        final double sunX = r * Math.cos(lsa);
+        final double sunY = rSinLsa * Math.cos(eps);
+        final double sunZ = rSinLsa * Math.sin(eps);
+
+        /* Calculates satellite's eclipse status and depth */
+        final double posX = position.getX();
+        final double posY = position.getY();
+        final double posZ = position.getZ();
+        final double posW = position.getW();
+
+        final double sdEarth = Math.asin(EARTH_RADIUS / posW);
+        final double rx = sunX - posX;
+        final double ry = sunY - posY;
+        final double rz = sunZ - posZ;
+        final double rhoW = Math.sqrt(rx * rx + ry * ry + rz * rz);
+        final double sdSun = Math.asin(SOLAR_RADIUS / rhoW);
+
+        // earth = -position, so dot(sunVector, earth) = -dot(sunVector, position)
+        final double cosDelta = -(sunX * posX + sunY * posY + sunZ * posZ) / (r * posW);
+        final double delta = Math.acos(Math.max(-1.0, Math.min(1.0, cosDelta)));
+        eclipseDepth = sdEarth - sdSun - delta;
+
+        return sdEarth >= sdSun && eclipseDepth >= 0;
     }
 
     /**
@@ -963,6 +1088,9 @@ abstract class AbstractSatellite implements Satellite, Serializable {
     }
 
     protected void calculatePhase(final double xlt, final double xnode, final double omgadf) {
+        if (satPos == null) {
+            return;
+        }
         /* Phase in radians */
         double phaseValue = xlt - xnode - omgadf + TWO_PI;
 

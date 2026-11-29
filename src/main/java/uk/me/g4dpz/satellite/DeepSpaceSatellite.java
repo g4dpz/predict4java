@@ -53,6 +53,28 @@ import java.io.Serializable;
 public class DeepSpaceSatellite extends AbstractSatellite {
 
     private static final long serialVersionUID = -9151311937099118037L;
+
+    // Precomputed trig constants for DeepSpaceCalculator resonance integrator
+    private static final double SIN_G22 = Math.sin(DeepSpaceCalculator.G22);
+    private static final double COS_G22 = Math.cos(DeepSpaceCalculator.G22);
+    private static final double SIN_G32 = Math.sin(DeepSpaceCalculator.G32);
+    private static final double COS_G32 = Math.cos(DeepSpaceCalculator.G32);
+    private static final double SIN_G44 = Math.sin(DeepSpaceCalculator.G44);
+    private static final double COS_G44 = Math.cos(DeepSpaceCalculator.G44);
+    private static final double SIN_G52 = Math.sin(DeepSpaceCalculator.G52);
+    private static final double COS_G52 = Math.cos(DeepSpaceCalculator.G52);
+    private static final double SIN_G54 = Math.sin(DeepSpaceCalculator.G54);
+    private static final double COS_G54 = Math.cos(DeepSpaceCalculator.G54);
+
+    private static final double FASX2 = 0.13130908;
+    private static final double FASX4 = 2.8843198;
+    private static final double FASX6 = 0.37448087;
+    private static final double SIN_FASX2 = Math.sin(FASX2);
+    private static final double COS_FASX2 = Math.cos(FASX2);
+    private static final double SIN_2FASX4 = Math.sin(2.0 * FASX4);
+    private static final double COS_2FASX4 = Math.cos(2.0 * FASX4);
+    private static final double SIN_3FASX6 = Math.sin(3.0 * FASX6);
+    private static final double COS_3FASX6 = Math.cos(3.0 * FASX6);
     private double c1;
     private double c4;
     private double x1mth2;
@@ -92,93 +114,115 @@ public class DeepSpaceSatellite extends AbstractSatellite {
     @Override
     protected synchronized void calculateSDP4(final double tsince) {
 
-        final double[] temp = new double[12];
-
         /* Initialization */
-
         if (!sdp4Init) {
-
             initSDP4();
         }
 
-        final double xmdf = getTLE().getXmo() + dsv.xmdot * tsince;
+        final TLE tle = getTLE();
+
+        final double xmdf = tle.getXmo() + dsv.xmdot * tsince;
         final double tsq = tsince * tsince;
         final double templ = t2cof * tsq;
         dsv.xll = xmdf + dsv.xnodp * templ;
 
-        dsv.omgadf = getTLE().getOmegao() + dsv.omgdot * tsince;
-        final double xnoddf = getTLE().getXnodeo() + dsv.xnodot * tsince;
+        dsv.omgadf = tle.getOmegao() + dsv.omgdot * tsince;
+        final double xnoddf = tle.getXnodeo() + dsv.xnodot * tsince;
         dsv.xnode = xnoddf + xnodcf * tsq;
         final double tempa = 1.0 - c1 * tsince;
-        final double tempe = getTLE().getBstar() * c4 * tsince;
+        final double tempe = tle.getBstar() * c4 * tsince;
         dsv.xn = dsv.xnodp;
 
         dsv.t = tsince;
 
-        deep.dpsec(getTLE());
+        deep.dpsec(tle);
 
-        final double a = Math.pow(XKE / dsv.xn, TWO_THIRDS) * tempa * tempa;
+        final double cbrtA = Math.cbrt(XKE / dsv.xn);
+        final double a = cbrtA * cbrtA * tempa * tempa;
         dsv.em = dsv.em - tempe;
-        deep.dpper(getTLE());
+        deep.dpper(tle);
 
         final double xl = dsv.xll + dsv.omgadf + dsv.xnode;
-        final double beta = Math.sqrt(1.0 - dsv.em * dsv.em);
-        dsv.xn = XKE / Math.pow(a, 1.5);
+        final double betaSq = 1.0 - dsv.em * dsv.em;
+        final double sqrtA = Math.sqrt(a);
+        dsv.xn = XKE / (a * sqrtA);
 
         /* Long period periodics */
         final double axn = dsv.em * Math.cos(dsv.omgadf);
-        temp[0] = AbstractSatellite.invert(a * beta * beta);
-        final double xll = temp[0] * xlcof * axn;
-        final double aynl = temp[0] * aycof;
+        final double invABetaSq = 1.0 / (a * betaSq);
+        final double xll = invABetaSq * xlcof * axn;
+        final double aynl = invABetaSq * aycof;
         final double xlt = xl + xll;
         final double ayn = dsv.em * Math.sin(dsv.omgadf) + aynl;
 
-        /* Solve Kepler'S Equation */
+        /* Solve Kepler's Equation without heap-allocating a scratch array */
         final double capu = AbstractSatellite.mod2PI(xlt - dsv.xnode);
-        temp[2] = capu;
+        double currentEpw = capu;
+        double sinEpw;
+        double cosEpw;
+        double t3;
+        double t4;
+        double t5;
+        double t6;
+        boolean converged = false;
+        int i = 0;
 
-        AbstractSatellite.converge(temp, axn, ayn, capu);
+        do {
+            sinEpw = Math.sin(currentEpw);
+            cosEpw = Math.cos(currentEpw);
+            t3 = axn * sinEpw;
+            t4 = ayn * cosEpw;
+            t5 = axn * cosEpw;
+            t6 = ayn * sinEpw;
+            final double epw = (capu - t4 + t3 - currentEpw)
+                    / (1.0 - t5 - t6) + currentEpw;
 
-        calculatePositionAndVelocity(temp, a, axn, ayn);
+            if (Math.abs(epw - currentEpw) <= EPSILON) {
+                converged = true;
+            }
+            else {
+                currentEpw = epw;
+            }
+        }
+        while (i++ < 10 && !converged);
+
+        calculatePositionAndVelocity(t5 + t6, t3 - t4, sinEpw, cosEpw, a, sqrtA, axn, ayn);
 
         calculatePhase(xlt, dsv.xnode, dsv.omgadf);
     }
 
-    private void calculatePositionAndVelocity(final double[] temp, final double a, final double axn, final double ayn) {
-        final double ecose = temp[5] + temp[6];
-        final double esine = temp[3] - temp[4];
-        final double axnSq = axn * axn;
-        final double aynSq = ayn * ayn;
-        final double elsq = axnSq + aynSq;
-        temp[0] = 1.0 - elsq;
-        final double pl = a * temp[0];
-        temp[9] = a * (1.0 - ecose);
-        temp[1] = AbstractSatellite.invert(temp[9]);
-        temp[10] = XKE * Math.sqrt(a) * esine * temp[1];
-        temp[11] = XKE * Math.sqrt(pl) * temp[1];
-        temp[2] = a * temp[1];
-        final double betal = Math.sqrt(temp[0]);
-        temp[3] = AbstractSatellite.invert(1.0 + betal);
-        final double cosu = temp[2]
-                * (temp[8] - axn + ayn * esine * temp[3]);
-        final double sinu = temp[2]
-                * (temp[7] - ayn - axn * esine * temp[3]);
+    private void calculatePositionAndVelocity(final double ecose, final double esine,
+            final double sinEpw, final double cosEpw, final double a, final double sqrtA,
+            final double axn, final double ayn) {
+        final double elsq = axn * axn + ayn * ayn;
+        final double oneMinusElsq = 1.0 - elsq;
+        final double pl = a * oneMinusElsq;
+        final double r = a * (1.0 - ecose);
+        final double invR = 1.0 / r;
+        final double betal = Math.sqrt(oneMinusElsq);
+        final double rdot = XKE * sqrtA * esine * invR;
+        final double rfdot = XKE * sqrtA * betal * invR;
+        final double aOverR = a * invR;
+        final double invOnePlusBetal = 1.0 / (1.0 + betal);
+        final double esineFactor = esine * invOnePlusBetal;
+        final double cosu = aOverR * (cosEpw - axn + ayn * esineFactor);
+        final double sinu = aOverR * (sinEpw - ayn - axn * esineFactor);
         final double u = Math.atan2(sinu, cosu);
         final double sin2u = 2.0 * sinu * cosu;
-        final double cos2u = 2.0 * cosu * cosu - 1;
-        temp[0] = AbstractSatellite.invert(pl);
-        temp[1] = CK2 * temp[0];
-        temp[2] = temp[1] * temp[0];
+        final double cos2u = 2.0 * cosu * cosu - 1.0;
+        final double invPl = 1.0 / pl;
+        final double temp1 = CK2 * invPl;
+        final double temp2 = temp1 * invPl;
 
         /* Update for short periodics */
-        final double rk = temp[9] * (1.0 - 1.5 * temp[2] * betal * x3thm1) + 0.5
-                * temp[1] * x1mth2 * cos2u;
-        final double uk = u - 0.25 * temp[2] * x7thm1 * sin2u;
-        final double xnodek = dsv.xnode + 1.5 * temp[2] * dsv.cosio * sin2u;
-        final double xinck = dsv.xinc + 1.5 * temp[2] * dsv.cosio
+        final double rk = r * (1.0 - 1.5 * temp2 * betal * x3thm1) + 0.5
+                * temp1 * x1mth2 * cos2u;
+        final double uk = u - 0.25 * temp2 * x7thm1 * sin2u;
+        final double xnodek = dsv.xnode + 1.5 * temp2 * dsv.cosio * sin2u;
+        final double xinck = dsv.xinc + 1.5 * temp2 * dsv.cosio
                 * dsv.sinio * cos2u;
-        final double rdotk = temp[10] - dsv.xn * temp[1] * x1mth2 * sin2u;
-        final double rfdotk = temp[11] + dsv.xn * temp[1]
+        final double rdotk = rdot - dsv.xn * temp1 * x1mth2 * sin2u;
+        final double rfdotk = rfdot + dsv.xn * temp1
                 * (x1mth2 * cos2u + 1.5 * x3thm1);
 
         super.calculatePositionAndVelocity(rk, uk, xnodek, xinck, rdotk, rfdotk);
@@ -193,34 +237,39 @@ public class DeepSpaceSatellite extends AbstractSatellite {
         double temp3;
         sdp4Init = true;
 
+        final TLE tle = getTLE();
+
         /* Recover original mean motion (xnodp) and */
         /* semimajor axis (aodp) from input elements. */
 
-        recoverMeanMotionAndSemiMajorAxis();
+        recoverMeanMotionAndSemiMajorAxis(tle);
 
         /* For perigee below 156 km, the values */
         /* of S and QOMS2T are altered. */
-        setPerigee((dsv.aodp * (1.0 - getTLE().getEo()) - 1.0) * EARTH_RADIUS_KM);
+        final double eo = tle.getEo();
+        setPerigee((dsv.aodp * (1.0 - eo) - 1.0) * EARTH_RADIUS_KM);
 
         checkPerigee();
 
-        final double pinvsq = AbstractSatellite.invert(dsv.aodp * dsv.aodp * dsv.betao2 * dsv.betao2);
-        dsv.sing = Math.sin(getTLE().getOmegao());
-        dsv.cosg = Math.cos(getTLE().getOmegao());
-        final double tsi = AbstractSatellite.invert(dsv.aodp - getS4());
-        final double eta = dsv.aodp * getTLE().getEo() * tsi;
+        final double pinvsq = 1.0 / (dsv.aodp * dsv.aodp * dsv.betao2 * dsv.betao2);
+        final double omegao = tle.getOmegao();
+        dsv.sing = Math.sin(omegao);
+        dsv.cosg = Math.cos(omegao);
+        final double tsi = 1.0 / (dsv.aodp - getS4());
+        final double eta = dsv.aodp * eo * tsi;
         final double etasq = eta * eta;
-        final double eeta = getTLE().getEo() * eta;
+        final double eeta = eo * eta;
         final double psisq = Math.abs(1.0 - etasq);
-        final double coef = getQoms24() * Math.pow(tsi, 4);
-        final double coef1 = coef / Math.pow(psisq, 3.5);
+        final double tsi2 = tsi * tsi;
+        final double coef = getQoms24() * tsi2 * tsi2;
+        final double coef1 = coef / (psisq * psisq * psisq * Math.sqrt(psisq));
         final double c2 = coef1
                 * dsv.xnodp
                 * (dsv.aodp * (1.0 + 1.5 * etasq + eeta * (4.0 + etasq)) + 0.75
                         * CK2 * tsi / psisq * x3thm1
                         * (8.0 + 3.0 * etasq * (8.0 + etasq)));
-        c1 = getTLE().getBstar() * c2;
-        dsv.sinio = Math.sin(getTLE().getXincl());
+        c1 = tle.getBstar() * c2;
+        dsv.sinio = Math.sin(tle.getXincl());
         final double a3ovk2 = -J3_HARMONIC / CK2;
         x1mth2 = 1.0 - dsv.theta2;
         c4 = 2
@@ -228,7 +277,7 @@ public class DeepSpaceSatellite extends AbstractSatellite {
                 * coef1
                 * dsv.aodp
                 * dsv.betao2
-                * (eta * (2.0 + 0.5 * etasq) + getTLE().getEo()
+                * (eta * (2.0 + 0.5 * etasq) + eo
                         * (0.5 + 2 * etasq) - 2
                         * CK2
                         * tsi
@@ -237,7 +286,7 @@ public class DeepSpaceSatellite extends AbstractSatellite {
                                 * (1.0 - 2 * eeta + etasq * (1.5 - 0.5 * eeta)) + 0.75
                                 * x1mth2
                                 * (2.0 * etasq - eeta * (1.0 + etasq))
-                                * Math.cos(2.0 * getTLE().getOmegao())));
+                                * Math.cos(2.0 * omegao)));
         final double theta4 = dsv.theta2 * dsv.theta2;
         temp1 = 3.0 * CK2 * pinvsq * dsv.xnodp;
         temp2 = temp1 * CK2 * pinvsq;
@@ -261,18 +310,21 @@ public class DeepSpaceSatellite extends AbstractSatellite {
 
         /* initialize Deep() */
 
-        deep.init(getTLE());
+        deep.init(tle);
     }
 
     /**
      *
      */
-    private void recoverMeanMotionAndSemiMajorAxis() {
-        final double a1 = Math.pow(XKE / getTLE().getXno(), TWO_THIRDS);
-        dsv.cosio = Math.cos(getTLE().getXincl());
+    private void recoverMeanMotionAndSemiMajorAxis(final TLE tle) {
+        final double xno = tle.getXno();
+        final double cbrtA1 = Math.cbrt(XKE / xno);
+        final double a1 = cbrtA1 * cbrtA1;
+        dsv.cosio = Math.cos(tle.getXincl());
         dsv.theta2 = dsv.cosio * dsv.cosio;
         x3thm1 = 3.0 * dsv.theta2 - 1;
-        dsv.eosq = getTLE().getEo() * getTLE().getEo();
+        final double eo = tle.getEo();
+        dsv.eosq = eo * eo;
         dsv.betao2 = 1.0 - dsv.eosq;
         dsv.betao = Math.sqrt(dsv.betao2);
         final double del1 = 1.5 * CK2 * x3thm1
@@ -281,7 +333,7 @@ public class DeepSpaceSatellite extends AbstractSatellite {
                 * (1.0 - del1 * (0.5 * TWO_THIRDS + del1 * (1.0 + 134 / 81 * del1)));
         final double delo = 1.5 * CK2 * x3thm1
                 / (ao * ao * dsv.betao * dsv.betao2);
-        dsv.xnodp = getTLE().getXno() / (1.0 + delo);
+        dsv.xnodp = xno / (1.0 + delo);
         dsv.aodp = ao / (1.0 - delo);
     }
 
@@ -988,46 +1040,82 @@ public class DeepSpaceSatellite extends AbstractSatellite {
                     doLoop |= epochRestart;
                 }
 
-                /* Dot terms calculated */
+                /* Dot terms calculated using angle-addition identities to cut trig calls */
                 if (synchronous) {
-                    xndot = del1 * Math.sin(xli - fasx2) + del2
-                            * Math.sin(2.0 * (xli - fasx4)) + del3
-                            * Math.sin(3.0 * (xli - fasx6));
-                    xnddt = del1 * Math.cos(xli - fasx2) + 2 * del2
-                            * Math.cos(2.0 * (xli - fasx4)) + 3.0 * del3
-                            * Math.cos(3.0 * (xli - fasx6));
+                    final double sinLi = Math.sin(xli);
+                    final double cosLi = Math.cos(xli);
+                    final double sin2Li = 2.0 * sinLi * cosLi;
+                    final double cos2Li = cosLi * cosLi - sinLi * sinLi;
+                    final double sin3Li = sin2Li * cosLi + cos2Li * sinLi;
+                    final double cos3Li = cos2Li * cosLi - sin2Li * sinLi;
+
+                    final double s1t = sinLi * COS_FASX2 - cosLi * SIN_FASX2;
+                    final double c1t = cosLi * COS_FASX2 + sinLi * SIN_FASX2;
+                    final double s2t = sin2Li * COS_2FASX4 - cos2Li * SIN_2FASX4;
+                    final double c2t = cos2Li * COS_2FASX4 + sin2Li * SIN_2FASX4;
+                    final double s3t = sin3Li * COS_3FASX6 - cos3Li * SIN_3FASX6;
+                    final double c3t = cos3Li * COS_3FASX6 + sin3Li * SIN_3FASX6;
+
+                    xndot = del1 * s1t + del2 * s2t + del3 * s3t;
+                    xnddt = del1 * c1t + 2.0 * del2 * c2t + 3.0 * del3 * c3t;
                 }
                 else {
                     xomi = omegaq + dsv.omgdot * atime;
-                    x2omi = xomi + xomi;
-                    x2li = xli + xli;
-                    xndot = d2201 * Math.sin(x2omi + xli - G22) + d2211
-                            * Math.sin(xli - G22) + d3210
-                            * Math.sin(xomi + xli - G32) + d3222
-                            * Math.sin(-xomi + xli - G32) + d4410
-                            * Math.sin(x2omi + x2li - G44) + d4422
-                            * Math.sin(x2li - G44) + d5220
-                            * Math.sin(xomi + xli - G52) + d5232
-                            * Math.sin(-xomi + xli - G52) + d5421
-                            * Math.sin(xomi + x2li - G54) + d5433
-                            * Math.sin(-xomi + x2li - G54);
-                    xnddt = d2201
-                            * Math.cos(x2omi + xli - G22)
-                            + d2211
-                            * Math.cos(xli - G22)
-                            + d3210
-                            * Math.cos(xomi + xli - G32)
-                            + d3222
-                            * Math.cos(-xomi + xli - G32)
-                            + d5220
-                            * Math.cos(xomi + xli - G52)
-                            + d5232
-                            * Math.cos(-xomi + xli - G52)
-                            + 2
-                            * (d4410 * Math.cos(x2omi + x2li - G44) + d4422
-                                    * Math.cos(x2li - G44) + d5421
-                                    * Math.cos(xomi + x2li - G54) + d5433
-                                    * Math.cos(-xomi + x2li - G54));
+                    final double sinOmi = Math.sin(xomi);
+                    final double cosOmi = Math.cos(xomi);
+                    final double sinLi = Math.sin(xli);
+                    final double cosLi = Math.cos(xli);
+
+                    final double sin2Omi = 2.0 * sinOmi * cosOmi;
+                    final double cos2Omi = cosOmi * cosOmi - sinOmi * sinOmi;
+                    final double sin2Li = 2.0 * sinLi * cosLi;
+                    final double cos2Li = cosLi * cosLi - sinLi * sinLi;
+
+                    final double sin2OmiPLi = sin2Omi * cosLi + cos2Omi * sinLi;
+                    final double cos2OmiPLi = cos2Omi * cosLi - sin2Omi * sinLi;
+
+                    final double sinOmiCosLi = sinOmi * cosLi;
+                    final double cosOmiSinLi = cosOmi * sinLi;
+                    final double cosOmiCosLi = cosOmi * cosLi;
+                    final double sinOmiSinLi = sinOmi * sinLi;
+                    final double sinP11 = cosOmiSinLi + sinOmiCosLi;
+                    final double cosP11 = cosOmiCosLi - sinOmiSinLi;
+                    final double sinM11 = cosOmiSinLi - sinOmiCosLi;
+                    final double cosM11 = cosOmiCosLi + sinOmiSinLi;
+
+                    final double sin2OmiP2Li = sin2Omi * cos2Li + cos2Omi * sin2Li;
+                    final double cos2OmiP2Li = cos2Omi * cos2Li - sin2Omi * sin2Li;
+
+                    final double sinOmiCos2Li = sinOmi * cos2Li;
+                    final double cosOmiSin2Li = cosOmi * sin2Li;
+                    final double cosOmiCos2Li = cosOmi * cos2Li;
+                    final double sinOmiSin2Li = sinOmi * sin2Li;
+                    final double sinP12 = cosOmiSin2Li + sinOmiCos2Li;
+                    final double cosP12 = cosOmiCos2Li - sinOmiSin2Li;
+                    final double sinM12 = cosOmiSin2Li - sinOmiCos2Li;
+                    final double cosM12 = cosOmiCos2Li + sinOmiSin2Li;
+
+                    final double s22 = d2201 * sin2OmiPLi + d2211 * sinLi;
+                    final double c22 = d2201 * cos2OmiPLi + d2211 * cosLi;
+                    final double s32 = d3210 * sinP11 + d3222 * sinM11;
+                    final double c32 = d3210 * cosP11 + d3222 * cosM11;
+                    final double s44 = d4410 * sin2OmiP2Li + d4422 * sin2Li;
+                    final double c44 = d4410 * cos2OmiP2Li + d4422 * cos2Li;
+                    final double s52 = d5220 * sinP11 + d5232 * sinM11;
+                    final double c52 = d5220 * cosP11 + d5232 * cosM11;
+                    final double s54 = d5421 * sinP12 + d5433 * sinM12;
+                    final double c54 = d5421 * cosP12 + d5433 * cosM12;
+
+                    xndot = (s22 * COS_G22 - c22 * SIN_G22)
+                            + (s32 * COS_G32 - c32 * SIN_G32)
+                            + (s44 * COS_G44 - c44 * SIN_G44)
+                            + (s52 * COS_G52 - c52 * SIN_G52)
+                            + (s54 * COS_G54 - c54 * SIN_G54);
+                    xnddt = (c22 * COS_G22 + s22 * SIN_G22)
+                            + (c32 * COS_G32 + s32 * SIN_G32)
+                            + (c52 * COS_G52 + s52 * SIN_G52)
+                            + 2.0 * ((c44 * COS_G44 + s44 * SIN_G44)
+                                    + (c54 * COS_G54 + s54 * SIN_G54));
                 }
 
                 xldot = xni + xfact;
