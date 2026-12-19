@@ -105,4 +105,28 @@
             <Bug pattern="RCN_REDUNDANT_COMPARISON_OF_NULL_AND_NONNULL_VALUE"/>
         </Or>
     </Match>
+
+    <!-- SpotBugs 4.10.5 false positive: getAzimuthElevation(currentMillis, azEl) mutates azEl[1]
+         on every iteration inside the AOS/LOS horizon-crossing loops -->
+    <Match>
+        <Class name="uk.me.g4dpz.satellite.PassPredictor"/>
+        <Or>
+            <Method name="nextSatPass"/>
+            <Method name="findPassFromBelowHorizon"/>
+        </Or>
+        <Bug pattern="IL_INFINITE_LOOP"/>
+    </Match>
+
+    <!-- AbstractSatellite returns the newly created SatPos and immutable-by-convention TLE directly
+         by design as part of its public API -->
+    <Match>
+        <Class name="uk.me.g4dpz.satellite.AbstractSatellite"/>
+        <Or>
+            <Method name="getPosition"/>
+            <Method name="getTLE"/>
+            <Method name="calculateSatelliteGroundTrack"/>
+            <Method name="calculateSatPosForGroundStation"/>
+        </Or>
+        <Bug pattern="EI_EXPOSE_REP"/>
+    </Match>
 </FindBugsFilter>
