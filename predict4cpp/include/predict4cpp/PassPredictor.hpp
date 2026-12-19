@@ -109,7 +109,10 @@ private:
                                             const TimePoint& searchUntil);
     void refinePassPeak(SatPassTime& pass);
     int threeQuarterOrbitMinutes() const;
+    std::string detectPolePassed(const TimePoint& prevTime, double prevAzRad,
+                                 const TimePoint& currTime, double currAzRad);
     static std::string getPolePassed(const SatPos& prevPos, const SatPos& satPos);
+    static std::string getPolePassed(double prevAzRad, double currAzRad);
     static bool willBeSeen(const TLE& tle, const GroundStationPosition& qth);
 
     TLE tle_;
