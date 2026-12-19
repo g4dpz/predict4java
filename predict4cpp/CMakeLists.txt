@@ -13,7 +13,9 @@ set(CORE_SOURCES
     src/LEOSatellite.cpp
     src/DeepSpaceSatellite.cpp
     src/GroundStationPosition.cpp
+    src/PassGeometry.cpp
     src/PassPredictor.cpp
+    src/RotatorPassPlanner.cpp
 )
 
 # FFI library sources
@@ -102,6 +104,16 @@ if(BUILD_TESTS)
     endif()
     add_test(NAME ffi_pass_predictor
              COMMAND test_ffi_pass_predictor $<TARGET_FILE:predict4cpp_ffi>)
+
+    # Rotator pass path planner and pass geometry tests
+    add_executable(test_rotator_planner tests/test_rotator_planner.cpp ${CORE_SOURCES})
+    target_include_directories(test_rotator_planner PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_rotator_planner PRIVATE -Wall -Wextra -O2)
+    endif()
+    add_test(NAME rotator_planner COMMAND test_rotator_planner)
 
     # Prints passes for comparison with predict4java (see tests/compare_pass_predictor.sh)
     add_executable(pass_dump tests/pass_dump.cpp ${CORE_SOURCES})

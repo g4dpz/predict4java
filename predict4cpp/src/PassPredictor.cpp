@@ -276,34 +276,67 @@ std::vector<SatPassTime> PassPredictor::getPassesInWindow(const TimePoint& start
 namespace {
 
 constexpr double kPoleSubdivideDeltaDeg = 60.0;
-
-double normalizeAzimuthDeg(double deg) {
-    double normalized = std::fmod(deg, 360.0);
-    if (normalized < 0.0) {
-        normalized += 360.0;
-    }
-    return normalized;
-}
-
-double shortestAzimuthDeltaDeg(double fromDeg, double toDeg) {
-    double diff = std::fmod(toDeg - fromDeg, 360.0);
-    if (diff > 180.0) {
-        diff -= 360.0;
-    } else if (diff <= -180.0) {
-        diff += 360.0;
-    }
-    return diff;
-}
-
-bool crossesAzimuthDeg(double fromDeg, double toDeg, double stopDeg) {
-    const double relFrom = normalizeAzimuthDeg(fromDeg - stopDeg);
-    const double relTo = normalizeAzimuthDeg(toDeg - stopDeg);
-    const double delta = shortestAzimuthDeltaDeg(relFrom, relTo);
-    const double unwrappedEnd = relFrom + delta;
-    return (delta > 0.0 && unwrappedEnd >= 360.0) || (delta < 0.0 && unwrappedEnd < 0.0);
-}
+constexpr int64_t kProfileStepMs = 1000;
+constexpr int64_t kProfileMinSubdivideMs = 200;
 
 } // namespace
+
+PassGeometry PassPredictor::analyzePass(const SatPassTime& pass) {
+    return analyzePass(pass.getStartTime(), pass.getEndTime());
+}
+
+PassGeometry PassPredictor::analyzePass(const TimePoint& start, const TimePoint& end) {
+    const int64_t startMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        start.time_since_epoch()).count();
+    const int64_t endMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        end.time_since_epoch()).count();
+    if (endMs < startMs) {
+        throw std::invalid_argument("End time must not be before start time");
+    }
+
+    const std::size_t estimated = static_cast<std::size_t>((endMs - startMs) / kProfileStepMs) + 2;
+    std::vector<PassSample> samples;
+    samples.reserve(estimated);
+
+    PassSample prev = sampleAt(startMs);
+    samples.push_back(prev);
+
+    int64_t t = startMs;
+    while (t < endMs) {
+        const int64_t nextT = std::min(t + kProfileStepMs, endMs);
+        const PassSample curr = sampleAt(nextT);
+        appendWithZenithSubdivision(samples, prev, curr);
+        prev = curr;
+        t = nextT;
+    }
+
+    return PassGeometry::fromSamples(samples);
+}
+
+PassSample PassPredictor::sampleAt(int64_t timeMillis) {
+    const TimePoint tp = TimePoint(std::chrono::milliseconds(timeMillis));
+    const SatPos pos = getSatPos(tp);
+    const double azDeg = pos.getAzimuth() / kTwoPi * 360.0;
+    const double elDeg = pos.getElevation() / kTwoPi * 360.0;
+    return PassSample(timeMillis, azDeg, elDeg);
+}
+
+void PassPredictor::appendWithZenithSubdivision(std::vector<PassSample>& samples,
+                                                const PassSample& prev,
+                                                const PassSample& curr) {
+    const double deltaAz = shortestAzimuthDeltaDeg(prev.azimuthDeg, curr.azimuthDeg);
+    const int64_t spanMs = curr.timeMillis - prev.timeMillis;
+    if (std::abs(deltaAz) > kPoleSubdivideDeltaDeg && spanMs >= 2 * kProfileMinSubdivideMs) {
+        const int64_t midMs = prev.timeMillis + spanMs / 2;
+        if (midMs > prev.timeMillis && midMs < curr.timeMillis) {
+            const PassSample mid = sampleAt(midMs);
+            appendWithZenithSubdivision(samples, prev, mid);
+            appendWithZenithSubdivision(samples, mid, curr);
+            return;
+        }
+    }
+    samples.push_back(curr);
+}
 
 std::string PassPredictor::detectPolePassed(const TimePoint& prevTime, double prevAzRad,
                                             const TimePoint& currTime, double currAzRad) {

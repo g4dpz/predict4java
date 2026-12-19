@@ -96,14 +96,18 @@ double AbstractSatellite::julianDateOfEpoch(double epoch) {
 }
 
 double AbstractSatellite::calcCurrentDaynum(const std::chrono::system_clock::time_point& time) {
-    auto timeT = std::chrono::system_clock::to_time_t(time);
+    const auto totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        time.time_since_epoch()).count();
+    const long long wholeSecs = totalMs >= 0 ? (totalMs / 1000LL) : ((totalMs - 999LL) / 1000LL);
+    const double fracSec = static_cast<double>(totalMs - wholeSecs * 1000LL) / 1000.0;
+    const std::time_t timeT = static_cast<std::time_t>(wholeSecs);
     std::tm* utc = std::gmtime(&timeT);
-    
+
     int year = utc->tm_year + 1900;
     int dayOfYear = utc->tm_yday + 1;
-    
-    double fraction = (utc->tm_hour + (utc->tm_min + utc->tm_sec / 60.0) / 60.0) / 24.0;
-    
+
+    double fraction = (utc->tm_hour + (utc->tm_min + (utc->tm_sec + fracSec) / 60.0) / 60.0) / 24.0;
+
     return julianDateOfYear(year) + dayOfYear + fraction;
 }
 

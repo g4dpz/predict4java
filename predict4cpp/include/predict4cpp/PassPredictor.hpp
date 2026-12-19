@@ -2,6 +2,7 @@
 
 #include "predict4cpp/AbstractSatellite.hpp"
 #include "predict4cpp/GroundStationPosition.hpp"
+#include "predict4cpp/PassGeometry.hpp"
 #include "predict4cpp/SatPassTime.hpp"
 #include "predict4cpp/TLE.hpp"
 #include <chrono>
@@ -94,6 +95,18 @@ public:
     std::vector<SatPassTime> getPassesInWindow(const TimePoint& start, const TimePoint& end,
                                                bool refinePeak = true);
 
+    /**
+     * Builds a 1 Hz pass profile (adaptively subdivided down to 5 Hz near zenith where
+     * azimuth changes rapidly) and returns its PassGeometry.
+     */
+    PassGeometry analyzePass(const SatPassTime& pass);
+
+    /**
+     * Builds a 1 Hz pass profile between start and end (adaptively subdivided down to 5 Hz
+     * near zenith) and returns its PassGeometry.
+     */
+    PassGeometry analyzePass(const TimePoint& start, const TimePoint& end);
+
     /** Number of position calculations made by the last getPasses call. */
     int getIterationCount() const { return iterationCount_; }
 
@@ -108,6 +121,10 @@ private:
     std::optional<SatPassTime> findNextPass(const TimePoint& date, bool windBack,
                                             const TimePoint& searchUntil);
     void refinePassPeak(SatPassTime& pass);
+    PassSample sampleAt(int64_t timeMillis);
+    void appendWithZenithSubdivision(std::vector<PassSample>& samples,
+                                     const PassSample& prev,
+                                     const PassSample& curr);
     int threeQuarterOrbitMinutes() const;
     std::string detectPolePassed(const TimePoint& prevTime, double prevAzRad,
                                  const TimePoint& currTime, double currAzRad);
