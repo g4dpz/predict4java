@@ -88,15 +88,24 @@ public final class PassGeometry {
         }
 
         final List<PassSample> copy = new ArrayList<PassSample>(inputSamples.size());
-        for (int i = 0; i < inputSamples.size(); i++) {
-            final PassSample sample = inputSamples.get(i);
+        PassSample prevInput = null;
+        int idx = 0;
+        for (final PassSample sample : inputSamples) {
             if (sample == null) {
-                throw new IllegalArgumentException("Pass sample at index " + i + " must not be null");
+                throw new IllegalArgumentException("Pass sample at index " + idx + " must not be null");
             }
-            if (i > 0 && sample.getTimeMillis() < inputSamples.get(i - 1).getTimeMillis()) {
-                throw new IllegalArgumentException("Pass samples must be ordered by non-decreasing timestamp");
+            if (prevInput != null) {
+                if (sample.getTimeMillis() < prevInput.getTimeMillis()) {
+                    throw new IllegalArgumentException("Pass samples must be ordered by non-decreasing timestamp");
+                }
+                if (sample.getTimeMillis() == prevInput.getTimeMillis() && !sample.equals(prevInput)) {
+                    throw new IllegalArgumentException(
+                            "Conflicting pass samples at identical timestamp " + sample.getTimeMillis());
+                }
             }
             copy.add(sample);
+            prevInput = sample;
+            idx++;
         }
 
         final int count = copy.size();

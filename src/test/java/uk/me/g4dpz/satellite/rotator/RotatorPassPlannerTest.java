@@ -99,7 +99,10 @@ public class RotatorPassPlannerTest extends AbstractSatelliteTestBase {
         assertEquals(1, plan.getUnwindCount());
         assertEquals(0, plan.getAbsorbedOvershootPoints());
         assertTrue(plan.hasUnwindSplit());
-        assertEquals(20_000L, plan.getUnwindTimeMillis());
+        // Stop crossing between 10 deg (t=10s) and 350 deg (t=20s) occurs at t=15s
+        assertEquals(15_000L, plan.getUnwindTimeMillis());
+        assertEquals(2.0, plan.mapLive(14_000L, 2.0, 35.0).getCommandAzimuthDeg(), 1e-6);
+        assertEquals(358.0, plan.mapLive(16_000L, 358.0, 35.0).getCommandAzimuthDeg(), 1e-6);
 
         // Live mapping with timestamps reproduces the planned split cleanly
         for (int i = 0; i < pass.getSampleCount(); i++) {
@@ -507,6 +510,28 @@ public class RotatorPassPlannerTest extends AbstractSatelliteTestBase {
         assertEquals(1, plan.getUnwindCount());
         assertEquals("Rate-limited axis lag must carry across the 20 s tail",
                 21.0, plan.getEstimatedSignalLossSec(), 1e-6);
+    }
+
+    @Test
+    public void testPartialIntervalCatchUpRecoveryTimeIncludedInSignalLoss() {
+        // 350 -> 1 unwind over 1 s at 3 deg/s (349 deg mechanical jump), followed by a single
+        // 116 s stationary interval at 1 deg. Total recovery time is 349 / 3 = 116.333 s
+        // (1 s + 115.333 s within the second interval).
+        final PassGeometry pass = PassGeometry.fromSamples(Arrays.asList(
+                new PassSample(0L, 350.0, 10.0),
+                new PassSample(1_000L, 1.0, 10.0),
+                new PassSample(117_000L, 1.0, 10.0)));
+
+        final RotatorCapabilities caps = RotatorCapabilities.builder()
+                .maxAzimuthDeg(360.0)
+                .maxElevationDeg(90.0)
+                .slewRateDegPerSec(3.0)
+                .overshootAbsorptionDeg(0.0)
+                .build();
+
+        final RotatorPassPlan plan = RotatorPassPlanner.plan(pass, caps);
+        assertEquals(1, plan.getUnwindCount());
+        assertEquals(349.0 / 3.0, plan.getEstimatedSignalLossSec(), 1e-3);
     }
 
     @Test

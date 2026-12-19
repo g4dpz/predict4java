@@ -588,8 +588,9 @@ public class PassPredictor {
                 }
             } while (elevation > 0.0);
         } else {
-            currentMillis = Math.min(currentMillis, windowEndMs);
-            getAzimuthElevation(currentMillis, azEl);
+            // Pass remained above the horizon past the search cap: recompute metadata strictly
+            // over [startMillis, windowEndMs] so TCA and max elevation lie within the returned pass.
+            return traceVisiblePass(startMillis, windowEndMs, windowEndMs);
         }
 
         final long endMillis = currentMillis;

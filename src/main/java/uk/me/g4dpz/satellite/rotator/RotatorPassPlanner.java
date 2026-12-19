@@ -268,6 +268,13 @@ public final class RotatorPassPlanner {
                     sample.getAzimuthDeg(), sample.getElevationDeg(), targetRel, flipped, capabilities));
         }
 
+        final long unwindTimeMs = computeUnwindTimestamp(
+                samples.get(bestSplit - 1).getTimeMillis(),
+                samples.get(bestSplit).getTimeMillis(),
+                unwrappedRel[bestSplit - 1] + bestPreShift,
+                unwrappedRel[bestSplit] + bestPreShift,
+                maxAz);
+
         final RotatorPassBranch branch = resolveWholePassBranch(flipped, usesExtended);
         return summarizePlan(
                 geometry, capabilities, branch, commands, targetRelArr, mechRel,
@@ -275,10 +282,30 @@ public final class RotatorPassPlanner {
                 preMin[bestSplit - 1] + bestPreShift,
                 preMax[bestSplit - 1] + bestPreShift,
                 true,
-                samples.get(bestSplit).getTimeMillis(),
+                unwindTimeMs,
                 postMin[bestSplit] + bestPostShift,
                 postMax[bestSplit] + bestPostShift,
                 0.0, 0.0);
+    }
+
+    private static long computeUnwindTimestamp(
+            final long t0,
+            final long t1,
+            final double preAz0,
+            final double preAz1,
+            final double maxAz) {
+        if (t1 <= t0) {
+            return t1;
+        }
+        if (preAz1 < 0.0 && preAz0 >= 0.0) {
+            final double frac = preAz0 / (preAz0 - preAz1);
+            return t0 + Math.round(clamp(frac, 0.0, 1.0) * (t1 - t0));
+        }
+        if (preAz1 > maxAz && preAz0 <= maxAz) {
+            final double frac = (maxAz - preAz0) / (preAz1 - preAz0);
+            return t0 + Math.round(clamp(frac, 0.0, 1.0) * (t1 - t0));
+        }
+        return t1;
     }
 
     private static Double findBestShift(
@@ -502,9 +529,12 @@ public final class RotatorPassPlanner {
         double totalAzTravel = 0.0;
         double signalLossSec = 0.0;
 
-        // Simulate rate-limited mechanical axis tracking so slew lag carries across intervals
+        // Simulate rate-limited mechanical axis tracking so slew lag and mid-interval
+        // catch-up recovery times are accurately accounted for across intervals.
         double simAz = mechRel[0];
         double simEl = commands.get(0).getCommandElevationDeg();
+        boolean azWasLagging = false;
+        boolean elWasLagging = false;
 
         for (int i = 0; i < count; i++) {
             final RotatorCommand cmd = commands.get(i);
@@ -527,28 +557,34 @@ public final class RotatorPassPlanner {
 
                 final double dtSec = (samples.get(i).getTimeMillis() - samples.get(i - 1).getTimeMillis()) / 1000.0;
                 if (dtSec > 0.0) {
+                    final double prevTargetAz = mechRel[i - 1];
                     final double targetAz = mechRel[i];
-                    final double targetEl = cmd.getCommandElevationDeg();
-                    final double maxAzMove = capabilities.getAzimuthSlewRateDegPerSec() * dtSec;
-                    final double maxElMove = capabilities.getElevationSlewRateDegPerSec() * dtSec;
-
+                    final double azRate = capabilities.getAzimuthSlewRateDegPerSec();
+                    final double azLoss = computeAxisIntervalLoss(
+                            prevTargetAz, targetAz, simAz, azWasLagging, azRate, dtSec);
+                    final double maxAzMove = azRate * dtSec;
                     final double azDelta = targetAz - simAz;
-                    final boolean azLagging = Math.abs(azDelta) > maxAzMove + TIE_EPSILON;
-                    simAz = azLagging ? simAz + Math.copySign(maxAzMove, azDelta) : targetAz;
+                    azWasLagging = Math.abs(azDelta) > maxAzMove + TIE_EPSILON;
+                    simAz = azWasLagging ? simAz + Math.copySign(maxAzMove, azDelta) : targetAz;
 
-                    final boolean elLagging;
+                    final double elLoss;
                     if (capabilities.isAzimuthOnly()) {
-                        elLagging = false;
+                        elLoss = 0.0;
+                        elWasLagging = false;
                         simEl = 0.0;
                     } else {
+                        final double prevTargetEl = commands.get(i - 1).getCommandElevationDeg();
+                        final double targetEl = cmd.getCommandElevationDeg();
+                        final double elRate = capabilities.getElevationSlewRateDegPerSec();
+                        elLoss = computeAxisIntervalLoss(
+                                prevTargetEl, targetEl, simEl, elWasLagging, elRate, dtSec);
+                        final double maxElMove = elRate * dtSec;
                         final double elDelta = targetEl - simEl;
-                        elLagging = Math.abs(elDelta) > maxElMove + TIE_EPSILON;
-                        simEl = elLagging ? simEl + Math.copySign(maxElMove, elDelta) : targetEl;
+                        elWasLagging = Math.abs(elDelta) > maxElMove + TIE_EPSILON;
+                        simEl = elWasLagging ? simEl + Math.copySign(maxElMove, elDelta) : targetEl;
                     }
 
-                    if (azLagging || elLagging) {
-                        signalLossSec += dtSec;
-                    }
+                    signalLossSec += Math.max(azLoss, elLoss);
                 }
             }
         }
@@ -587,6 +623,34 @@ public final class RotatorPassPlanner {
                 overTheTopWireAzDeg);
 
         return new CandidatePlan(plan, unwindMaxElevationDeg, totalPointingErr);
+    }
+
+    private static double computeAxisIntervalLoss(
+            final double prevTarget,
+            final double target,
+            final double simPos,
+            final boolean wasLagging,
+            final double slewRate,
+            final double dtSec) {
+        final double maxMove = slewRate * dtSec;
+        final double delta = target - simPos;
+        if (Math.abs(delta) > maxMove + TIE_EPSILON) {
+            return dtSec;
+        }
+        if (!wasLagging) {
+            return 0.0;
+        }
+        final double initialGap = prevTarget - simPos;
+        if (Math.abs(initialGap) <= TIE_EPSILON) {
+            return 0.0;
+        }
+        final double targetVel = (target - prevTarget) / dtSec;
+        final double axisVel = Math.copySign(slewRate, initialGap);
+        final double closingVel = axisVel - targetVel;
+        if (Math.abs(closingVel) <= TIE_EPSILON) {
+            return dtSec;
+        }
+        return clamp(initialGap / closingVel, 0.0, dtSec);
     }
 
     private static boolean isBetter(final CandidatePlan a, final CandidatePlan b) {

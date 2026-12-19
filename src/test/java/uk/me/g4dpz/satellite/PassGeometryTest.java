@@ -301,13 +301,29 @@ public class PassGeometryTest extends AbstractSatelliteTestBase {
             }
         });
 
-        // PassGeometry null element and non-finite stop
+        // PassGeometry null element, conflicting same-timestamp samples, duplicate acceptance, LinkedList
         assertThrowsIllegalArg(new Runnable() {
             @Override
             public void run() {
                 PassGeometry.fromSamples(Arrays.asList(new PassSample(0L, 10.0, 10.0), null));
             }
         });
+        assertThrowsIllegalArg(new Runnable() {
+            @Override
+            public void run() {
+                PassGeometry.fromSamples(Arrays.asList(
+                        new PassSample(0L, 10.0, 10.0),
+                        new PassSample(0L, 100.0, 10.0),
+                        new PassSample(1000L, 100.0, 10.0)));
+            }
+        });
+        final java.util.LinkedList<PassSample> linked = new java.util.LinkedList<PassSample>();
+        linked.add(new PassSample(0L, 10.0, 10.0));
+        linked.add(new PassSample(0L, 10.0, 10.0)); // identical duplicate allowed
+        linked.add(new PassSample(1000L, 20.0, 20.0));
+        final PassGeometry linkedGeom = PassGeometry.fromSamples(linked);
+        assertEquals(10.0, linkedGeom.getAzimuthSpanDeg(), 1e-9);
+        assertEquals(10.0, linkedGeom.getMaxAzimuthRateDegPerSec(), 1e-9);
         final PassGeometry single = PassGeometry.fromSamples(
                 Collections.singletonList(new PassSample(1000L, 45.0, 20.0)));
         assertThrowsIllegalArg(new Runnable() {
