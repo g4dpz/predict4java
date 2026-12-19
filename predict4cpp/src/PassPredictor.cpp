@@ -127,10 +127,12 @@ std::optional<SatPassTime> PassPredictor::findNextPass(const TimePoint& date, bo
 
     // now find when it goes below, in 30 s steps
     std::string polePassed = kNone;
+    TimePoint prevTime = startDate;
     do {
         t += Seconds(30);
         satPos = getSatPos(t);
-        const std::string currPolePassed = getPolePassed(prevPos, satPos);
+        const std::string currPolePassed = detectPolePassed(prevTime, prevPos.getAzimuth(),
+                                                            t, satPos.getAzimuth());
         if (currPolePassed != kNone) {
             polePassed = currPolePassed;
         }
@@ -140,6 +142,7 @@ std::optional<SatPassTime> PassPredictor::findNextPass(const TimePoint& date, bo
             tca = t;
         }
         prevPos = satPos;
+        prevTime = t;
     } while (satPos.getElevation() > minElevationRad_);
 
     // refine it to 5 seconds
@@ -270,31 +273,71 @@ std::vector<SatPassTime> PassPredictor::getPassesInWindow(const TimePoint& start
     return passes;
 }
 
-std::string PassPredictor::getPolePassed(const SatPos& prevPos, const SatPos& satPos) {
-    std::string polePassed = kNone;
+namespace {
 
-    const double az1 = prevPos.getAzimuth() / kTwoPi * 360.0;
-    const double az2 = satPos.getAzimuth() / kTwoPi * 360.0;
+constexpr double kPoleSubdivideDeltaDeg = 60.0;
 
-    if (az1 > az2) {
-        // we may be moving from 350 or greater through north
-        if (az1 > 350 && az2 < 10) {
-            polePassed = kNorth;
-        } else if (az1 > 180 && az2 < 180) {
-            // we may be moving from 180 or greater through south
-            polePassed = kSouth;
-        }
-    } else {
-        // we may be moving from 10 or less through north
-        if (az1 < 10 && az2 > 350) {
-            polePassed = kNorth;
-        } else if (az1 < 180 && az2 > 180) {
-            // we may be moving from 180 or less through south
-            polePassed = kSouth;
-        }
+double normalizeAzimuthDeg(double deg) {
+    double normalized = std::fmod(deg, 360.0);
+    if (normalized < 0.0) {
+        normalized += 360.0;
+    }
+    return normalized;
+}
+
+double shortestAzimuthDeltaDeg(double fromDeg, double toDeg) {
+    double diff = std::fmod(toDeg - fromDeg, 360.0);
+    if (diff > 180.0) {
+        diff -= 360.0;
+    } else if (diff <= -180.0) {
+        diff += 360.0;
+    }
+    return diff;
+}
+
+bool crossesAzimuthDeg(double fromDeg, double toDeg, double stopDeg) {
+    const double relFrom = normalizeAzimuthDeg(fromDeg - stopDeg);
+    const double relTo = normalizeAzimuthDeg(toDeg - stopDeg);
+    const double delta = shortestAzimuthDeltaDeg(relFrom, relTo);
+    const double unwrappedEnd = relFrom + delta;
+    return (delta > 0.0 && unwrappedEnd >= 360.0) || (delta < 0.0 && unwrappedEnd < 0.0);
+}
+
+} // namespace
+
+std::string PassPredictor::detectPolePassed(const TimePoint& prevTime, double prevAzRad,
+                                            const TimePoint& currTime, double currAzRad) {
+    const double az1 = normalizeAzimuthDeg(prevAzRad / kTwoPi * 360.0);
+    const double az2 = normalizeAzimuthDeg(currAzRad / kTwoPi * 360.0);
+    const double delta = shortestAzimuthDeltaDeg(az1, az2);
+
+    const long long spanSec = std::chrono::duration_cast<Seconds>(currTime - prevTime).count();
+    if (std::abs(delta) > kPoleSubdivideDeltaDeg && spanSec >= 2) {
+        const TimePoint midTime = prevTime + Seconds(spanSec / 2);
+        const SatPos midPos = getSatPos(midTime);
+        const std::string first = detectPolePassed(prevTime, prevAzRad, midTime, midPos.getAzimuth());
+        const std::string second = detectPolePassed(midTime, midPos.getAzimuth(), currTime, currAzRad);
+        return second != kNone ? second : first;
     }
 
-    return polePassed;
+    return getPolePassed(prevAzRad, currAzRad);
+}
+
+std::string PassPredictor::getPolePassed(const SatPos& prevPos, const SatPos& satPos) {
+    return getPolePassed(prevPos.getAzimuth(), satPos.getAzimuth());
+}
+
+std::string PassPredictor::getPolePassed(double prevAzRad, double currAzRad) {
+    const double az1 = normalizeAzimuthDeg(prevAzRad / kTwoPi * 360.0);
+    const double az2 = normalizeAzimuthDeg(currAzRad / kTwoPi * 360.0);
+
+    if (crossesAzimuthDeg(az1, az2, 0.0)) {
+        return kNorth;
+    }
+    if (crossesAzimuthDeg(az1, az2, 180.0)) {
+        return kSouth;
+    }
+    return kNone;
 }
 
 bool PassPredictor::willBeSeen(const TLE& tle, const GroundStationPosition& qth) {
