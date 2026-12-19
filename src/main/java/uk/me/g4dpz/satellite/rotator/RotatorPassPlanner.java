@@ -164,11 +164,13 @@ public final class RotatorPassPlanner {
         final List<PassSample> samples = geometry.getSamples();
         final int count = samples.size();
         final List<RotatorCommand> commands = new ArrayList<RotatorCommand>(count);
+        final double[] targetRelArr = new double[count];
         final double[] mechRel = new double[count];
 
         for (int i = 0; i < count; i++) {
             final PassSample sample = samples.get(i);
             final double targetRel = unwrappedRel[i] + shift;
+            targetRelArr[i] = targetRel;
             final double clampedRel = clampStopRelative(targetRel, capabilities);
             mechRel[i] = clampedRel;
             commands.add(mapStopRelativePoint(
@@ -176,7 +178,7 @@ public final class RotatorPassPlanner {
         }
 
         return summarizePlan(
-                geometry, capabilities, branch, commands, mechRel,
+                geometry, capabilities, branch, commands, targetRelArr, mechRel,
                 0.0, minRel, maxRel, false, -1L, 0.0, 0.0, 0.0, 0.0);
     }
 
@@ -248,6 +250,7 @@ public final class RotatorPassPlanner {
         }
 
         final List<RotatorCommand> commands = new ArrayList<RotatorCommand>(count);
+        final double[] targetRelArr = new double[count];
         final double[] mechRel = new double[count];
         boolean usesExtended = false;
 
@@ -255,6 +258,7 @@ public final class RotatorPassPlanner {
             final PassSample sample = samples.get(i);
             final double shift = i < bestSplit ? bestPreShift : bestPostShift;
             final double targetRel = unwrappedRel[i] + shift;
+            targetRelArr[i] = targetRel;
             final double clampedRel = clampStopRelative(targetRel, capabilities);
             if (clampedRel > 360.0 + TIE_EPSILON) {
                 usesExtended = true;
@@ -266,7 +270,7 @@ public final class RotatorPassPlanner {
 
         final RotatorPassBranch branch = resolveWholePassBranch(flipped, usesExtended);
         return summarizePlan(
-                geometry, capabilities, branch, commands, mechRel,
+                geometry, capabilities, branch, commands, targetRelArr, mechRel,
                 bestSplitEl,
                 preMin[bestSplit - 1] + bestPreShift,
                 preMax[bestSplit - 1] + bestPreShift,
@@ -310,6 +314,7 @@ public final class RotatorPassPlanner {
         final int count = samples.size();
         final double stopDeg = capabilities.getAzimuthEndStopDeg();
         final List<RotatorCommand> commands = new ArrayList<RotatorCommand>(count);
+        final double[] targetRelArr = new double[count];
         final double[] mechRel = new double[count];
         double maxUnwindEl = 0.0;
 
@@ -317,6 +322,7 @@ public final class RotatorPassPlanner {
             final PassSample sample = samples.get(i);
             final double workAz = workingAzimuth(sample.getAzimuthDeg(), flipped);
             final double rel = PassPredictor.normalizeAzimuthDeg(workAz - stopDeg);
+            targetRelArr[i] = rel;
             mechRel[i] = rel;
             if (i > 0 && Math.abs(mechRel[i] - mechRel[i - 1]) > 180.0) {
                 maxUnwindEl = Math.max(maxUnwindEl, sample.getElevationDeg());
@@ -327,7 +333,7 @@ public final class RotatorPassPlanner {
 
         final RotatorPassBranch branch = resolveWholePassBranch(flipped, false);
         return summarizePlan(
-                geometry, capabilities, branch, commands, mechRel,
+                geometry, capabilities, branch, commands, targetRelArr, mechRel,
                 maxUnwindEl, 0.0, 360.0, false, -1L, 0.0, 360.0, 0.0, 0.0);
     }
 
@@ -394,7 +400,7 @@ public final class RotatorPassPlanner {
         }
 
         candidates.add(summarizePlan(
-                geometry, capabilities, branch, commands, mechRel,
+                geometry, capabilities, branch, commands, mechRel, mechRel,
                 0.0, planeRel, planeRel, false, -1L, 0.0, 0.0,
                 planeCompassAzDeg, planeWireAz));
     }
@@ -474,6 +480,7 @@ public final class RotatorPassPlanner {
             final RotatorCapabilities capabilities,
             final RotatorPassBranch branch,
             final List<RotatorCommand> commands,
+            final double[] targetRelArr,
             final double[] mechRel,
             final double unwindMaxElevationDeg,
             final double preMinRel,
@@ -495,6 +502,10 @@ public final class RotatorPassPlanner {
         double totalAzTravel = 0.0;
         double signalLossSec = 0.0;
 
+        // Simulate rate-limited mechanical axis tracking so slew lag carries across intervals
+        double simAz = mechRel[0];
+        double simEl = commands.get(0).getCommandElevationDeg();
+
         for (int i = 0; i < count; i++) {
             final RotatorCommand cmd = commands.get(i);
             final double err = cmd.getPointingErrorDeg();
@@ -509,8 +520,6 @@ public final class RotatorPassPlanner {
 
             if (i > 0) {
                 final double azStep = Math.abs(mechRel[i] - mechRel[i - 1]);
-                final double elStep = Math.abs(
-                        cmd.getCommandElevationDeg() - commands.get(i - 1).getCommandElevationDeg());
                 totalAzTravel += azStep;
                 if (azStep > 180.0) {
                     unwindCount++;
@@ -518,10 +527,26 @@ public final class RotatorPassPlanner {
 
                 final double dtSec = (samples.get(i).getTimeMillis() - samples.get(i - 1).getTimeMillis()) / 1000.0;
                 if (dtSec > 0.0) {
-                    final double azTime = azStep / capabilities.getAzimuthSlewRateDegPerSec();
-                    final double elTime = elStep / capabilities.getElevationSlewRateDegPerSec();
-                    final double requiredTime = Math.max(azTime, elTime);
-                    if (requiredTime > dtSec + TIE_EPSILON) {
+                    final double targetAz = mechRel[i];
+                    final double targetEl = cmd.getCommandElevationDeg();
+                    final double maxAzMove = capabilities.getAzimuthSlewRateDegPerSec() * dtSec;
+                    final double maxElMove = capabilities.getElevationSlewRateDegPerSec() * dtSec;
+
+                    final double azDelta = targetAz - simAz;
+                    final boolean azLagging = Math.abs(azDelta) > maxAzMove + TIE_EPSILON;
+                    simAz = azLagging ? simAz + Math.copySign(maxAzMove, azDelta) : targetAz;
+
+                    final boolean elLagging;
+                    if (capabilities.isAzimuthOnly()) {
+                        elLagging = false;
+                        simEl = 0.0;
+                    } else {
+                        final double elDelta = targetEl - simEl;
+                        elLagging = Math.abs(elDelta) > maxElMove + TIE_EPSILON;
+                        simEl = elLagging ? simEl + Math.copySign(maxElMove, elDelta) : targetEl;
+                    }
+
+                    if (azLagging || elLagging) {
                         signalLossSec += dtSec;
                     }
                 }
@@ -551,6 +576,7 @@ public final class RotatorPassPlanner {
                 signalLossSec,
                 prePosLeadTimeSec,
                 initialAzSlew,
+                targetRelArr,
                 preMinRel,
                 preMaxRel,
                 hasUnwindSplit,

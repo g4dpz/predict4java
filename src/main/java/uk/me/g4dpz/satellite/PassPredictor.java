@@ -95,6 +95,7 @@ public class PassPredictor {
     private static final long PROFILE_STEP_MS = 1_000L;
     private static final long PROFILE_MIN_SUBDIVIDE_MS = 200L;
     private static final long PEAK_REFINE_WINDOW_MS = 30_000L;
+    private static final long MAX_WINDOW_BACKTRACK_MS = 24L * 3600L * 1_000L;
 
     private static final String DEADSPOT_NONE = "none";
 
@@ -430,6 +431,12 @@ public class PassPredictor {
     /**
      * Gets all passes that overlap the window {@code [start, end)}, ordered by AOS.
      *
+     * <p>Unlike {@link #getPasses(Date, int, boolean)}, this method never searches beyond
+     * {@code end}, detects active long passes already in progress at {@code start} without
+     * relying on a fixed quarter-orbit wind-back, resumes directly after each pass's LOS so
+     * high-altitude passes are never skipped, and handles continuously visible satellites
+     * (such as geostationary orbits) cleanly by clamping to {@code [start, end]}.</p>
+     *
      * @param start window start time (inclusive)
      * @param end window end time (exclusive)
      * @param refinePeak whether to refine each pass's TCA and maximum elevation to 1-second resolution
@@ -447,32 +454,202 @@ public class PassPredictor {
         this.iterationCount = 0;
 
         final List<SatPassTime> passes = new ArrayList<SatPassTime>();
-        if (!end.after(start)) {
+        final long startMs = start.getTime();
+        final long endMs = end.getTime();
+        if (endMs <= startMs) {
             return passes;
         }
 
-        Date trackStartDate = new Date(start.getTime());
-        boolean wind = true;
+        final long orbitMs = meanMotion > 0.0
+                ? (long) ((24.0 * 3600.0 * 1_000.0) / meanMotion)
+                : MAX_WINDOW_BACKTRACK_MS;
+        final long maxBoundMs = Math.max(60_000L, Math.min(orbitMs, MAX_WINDOW_BACKTRACK_MS));
 
-        while (true) {
-            final SatPassTime pass = nextSatPass(trackStartDate, wind);
-            wind = false;
+        long cursorMs = startMs;
 
-            if (!pass.getStartTime().before(end)) {
+        // If the satellite is already above the horizon at window start, locate its true AOS
+        // by walking backward (bounded) rather than assuming a fixed quarter-orbit offset.
+        if (getElevation(startMs) > 0.0) {
+            long backMs = startMs;
+            while (getElevation(backMs) > 0.0 && (startMs - backMs) < maxBoundMs) {
+                backMs -= 60_000L;
+            }
+            if (getElevation(backMs) > 0.0) {
+                // Continuously visible through the entire lookback (e.g. geostationary):
+                // trace the pass from startMs up to LOS or endMs.
+                final SatPassTime continuousPass = traceVisiblePass(startMs, endMs + maxBoundMs, endMs);
+                passes.add(refinePeak ? refinePassPeak(continuousPass) : continuousPass);
+                cursorMs = continuousPass.getEndTime().getTime() + 5_000L;
+            } else {
+                final SatPassTime activePass = findPassFromBelowHorizon(backMs, endMs, maxBoundMs);
+                if (activePass != null) {
+                    if (activePass.getEndTime().getTime() > startMs && activePass.getStartTime().getTime() < endMs) {
+                        passes.add(refinePeak ? refinePassPeak(activePass) : activePass);
+                    }
+                    cursorMs = Math.max(startMs, activePass.getEndTime().getTime() + 5_000L);
+                } else {
+                    return passes;
+                }
+            }
+        }
+
+        while (cursorMs < endMs) {
+            // Ensure cursor starts below the horizon before searching for the next AOS
+            while (cursorMs < endMs && getElevation(cursorMs) > 0.0) {
+                cursorMs += 5_000L;
+            }
+            if (cursorMs >= endMs) {
                 break;
             }
 
-            trackStartDate = new Date(pass.getEndTime().getTime()
-                    + (threeQuarterOrbitMinutes() * 60L * 1_000L));
-
-            if (!pass.getEndTime().after(start)) {
-                continue;
+            final SatPassTime pass = findPassFromBelowHorizon(cursorMs, endMs, maxBoundMs);
+            if (pass == null || pass.getStartTime().getTime() >= endMs) {
+                break;
             }
 
-            passes.add(refinePeak ? refinePassPeak(pass) : pass);
+            if (pass.getEndTime().getTime() > startMs) {
+                passes.add(refinePeak ? refinePassPeak(pass) : pass);
+            }
+            cursorMs = pass.getEndTime().getTime() + 5_000L;
         }
 
         return passes;
+    }
+
+    private SatPassTime findPassFromBelowHorizon(
+            final long searchStartMs,
+            final long windowEndMs,
+            final long maxPassSpanMs) {
+        long currentMillis = searchStartMs;
+        double elevation;
+
+        // Coarse 60 s search for AOS, bounded strictly by windowEndMs
+        do {
+            currentMillis += 60_000L;
+            elevation = getElevation(currentMillis);
+            if (elevation < 0.0 && currentMillis >= windowEndMs) {
+                return null;
+            }
+        } while (elevation < 0.0);
+
+        // Refine AOS to 5 s
+        final double[] azEl = new double[2];
+        double maxElevation = 0.0;
+        long tcaMillis = currentMillis;
+        double prevAzimuth = 0.0;
+        currentMillis -= 60_000L;
+        do {
+            currentMillis += 5_000L;
+            getAzimuthElevation(currentMillis, azEl);
+            elevation = azEl[1];
+            if (elevation > maxElevation) {
+                maxElevation = elevation;
+                tcaMillis = currentMillis;
+            }
+            prevAzimuth = azEl[0];
+        } while (elevation < 0.0);
+
+        final long startMillis = currentMillis;
+        if (startMillis >= windowEndMs) {
+            return null;
+        }
+        final int aosAzimuth = (int) ((azEl[0] / TWOPI) * 360.0);
+
+        final long maxLosMillis = Math.max(windowEndMs, startMillis + maxPassSpanMs);
+        String polePassed = DEADSPOT_NONE;
+        long prevMillis = startMillis;
+
+        do {
+            currentMillis += 30_000L;
+            getAzimuthElevation(currentMillis, azEl);
+            final String currPolePassed = detectPolePassed(prevMillis, prevAzimuth, currentMillis, azEl[0]);
+            if (!currPolePassed.equals(DEADSPOT_NONE)) {
+                polePassed = currPolePassed;
+            }
+            elevation = azEl[1];
+            if (elevation > maxElevation) {
+                maxElevation = elevation;
+                tcaMillis = currentMillis;
+            }
+            prevAzimuth = azEl[0];
+            prevMillis = currentMillis;
+        } while (elevation > 0.0 && currentMillis < maxLosMillis);
+
+        if (elevation <= 0.0) {
+            // Refine LOS to 5 s
+            currentMillis -= 30_000L;
+            do {
+                currentMillis += 5_000L;
+                getAzimuthElevation(currentMillis, azEl);
+                elevation = azEl[1];
+                if (elevation > maxElevation) {
+                    maxElevation = elevation;
+                    tcaMillis = currentMillis;
+                }
+            } while (elevation > 0.0);
+        } else {
+            currentMillis = Math.min(currentMillis, windowEndMs);
+            getAzimuthElevation(currentMillis, azEl);
+        }
+
+        final long endMillis = currentMillis;
+        final int losAzimuth = (int) ((azEl[0] / TWOPI) * 360.0);
+        this.tca = new Date(tcaMillis);
+
+        return new SatPassTime(new Date(startMillis), new Date(endMillis), this.tca, polePassed,
+                aosAzimuth, losAzimuth, (maxElevation / TWOPI) * 360.0);
+    }
+
+    private SatPassTime traceVisiblePass(
+            final long startMs,
+            final long maxLosMs,
+            final long clampEndMs) {
+        final double[] azEl = new double[2];
+        getAzimuthElevation(startMs, azEl);
+        final int aosAzimuth = (int) ((azEl[0] / TWOPI) * 360.0);
+        double maxElevation = azEl[1];
+        long tcaMillis = startMs;
+        double prevAzimuth = azEl[0];
+        long prevMillis = startMs;
+        String polePassed = DEADSPOT_NONE;
+
+        long currentMillis = startMs;
+        double elevation = azEl[1];
+        final long limitMs = Math.min(maxLosMs, clampEndMs);
+
+        while (elevation > 0.0 && currentMillis < limitMs) {
+            currentMillis = Math.min(currentMillis + 30_000L, limitMs);
+            getAzimuthElevation(currentMillis, azEl);
+            final String currPolePassed = detectPolePassed(prevMillis, prevAzimuth, currentMillis, azEl[0]);
+            if (!currPolePassed.equals(DEADSPOT_NONE)) {
+                polePassed = currPolePassed;
+            }
+            elevation = azEl[1];
+            if (elevation > maxElevation) {
+                maxElevation = elevation;
+                tcaMillis = currentMillis;
+            }
+            prevAzimuth = azEl[0];
+            prevMillis = currentMillis;
+        }
+
+        if (elevation <= 0.0 && currentMillis > startMs) {
+            currentMillis = Math.max(startMs, currentMillis - 30_000L);
+            do {
+                currentMillis += 5_000L;
+                getAzimuthElevation(currentMillis, azEl);
+                elevation = azEl[1];
+                if (elevation > maxElevation) {
+                    maxElevation = elevation;
+                    tcaMillis = currentMillis;
+                }
+            } while (elevation > 0.0 && currentMillis < limitMs);
+        }
+
+        final int losAzimuth = (int) ((azEl[0] / TWOPI) * 360.0);
+        this.tca = new Date(tcaMillis);
+        return new SatPassTime(new Date(startMs), new Date(currentMillis), this.tca, polePassed,
+                aosAzimuth, losAzimuth, (maxElevation / TWOPI) * 360.0);
     }
 
     /**

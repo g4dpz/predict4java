@@ -165,4 +165,97 @@ public class PassGeometryTest extends AbstractSatelliteTestBase {
                 new PassSample(2000L, 10.0, 10.0),
                 new PassSample(1000L, 20.0, 20.0)));
     }
+
+    @Test
+    public void testGetPassesInWindowBoundedOnEmptyWindowAndActiveMidPass() throws Exception {
+        final TLE tle = new TLE(LEO_TLE);
+        final PassPredictor predictor = new PassPredictor(tle, GROUND_STATION);
+        final Date epoch = new DateTime(EPOCH).toDate();
+
+        // First pass is 04:33:45 .. 04:41:00; a 10-minute window well before it must return empty
+        // without unbounded forward searching.
+        final Date emptyStart = new DateTime("2026-02-15T01:00:00Z").toDate();
+        final Date emptyEnd = new DateTime("2026-02-15T01:10:00Z").toDate();
+        final List<SatPassTime> emptyPasses = predictor.getPassesInWindow(emptyStart, emptyEnd, false);
+        assertTrue(emptyPasses.isEmpty());
+        assertTrue("Empty 10-min window should not search far past end",
+                predictor.getIterationCount() < 20);
+
+        // Start mid-pass during the first pass; the active pass must still be returned.
+        final SatPassTime firstPass = predictor.nextSatPass(epoch);
+        final Date midPassStart = new Date(firstPass.getStartTime().getTime() + 180_000L);
+        final Date midPassEnd = new Date(firstPass.getEndTime().getTime() + 60_000L);
+        final List<SatPassTime> activePasses = predictor.getPassesInWindow(midPassStart, midPassEnd, true);
+        assertEquals(1, activePasses.size());
+        assertEquals(firstPass.getStartTime(), activePasses.get(0).getStartTime());
+        assertTrue(activePasses.get(0).getMaxEl() >= firstPass.getMaxEl() - 1e-6);
+    }
+
+    @Test
+    public void testGetPassesInWindowHandlesLongMolniyaAndContinuousGeo() throws Exception {
+        // Molniya satellite with long visibility arcs (~10 hours above horizon, ~12 hour period)
+        final String[] molniyaTle = {
+            "MOLNIYA 3-50",
+            "1 25847U 99036A   26046.50000000 -.00000100  00000-0  00000-0 0  9995",
+            "2 25847  63.4000 100.0000 7200000 270.0000  20.0000  2.00600000123456"
+        };
+        final PassPredictor molniyaPredictor = new PassPredictor(new TLE(molniyaTle), GROUND_STATION);
+        final Date start = new DateTime(EPOCH).toDate();
+        final Date end = new Date(start.getTime() + 36L * 3600L * 1000L);
+        final List<SatPassTime> molniyaPasses = molniyaPredictor.getPassesInWindow(start, end, false);
+        assertFalse("Molniya should produce visible passes over 36 h", molniyaPasses.isEmpty());
+
+        // Start > 1/4 orbit (~3.5 h) into the first long Molniya pass to verify active-pass backtracking
+        final SatPassTime firstMolniya = molniyaPasses.get(0);
+        final long durationMs = firstMolniya.getEndTime().getTime() - firstMolniya.getStartTime().getTime();
+        if (durationMs > 4L * 3600L * 1000L) {
+            final Date lateMidStart = new Date(firstMolniya.getStartTime().getTime() + 4L * 3600L * 1000L);
+            final Date lateMidEnd = new Date(firstMolniya.getEndTime().getTime() + 60_000L);
+            final List<SatPassTime> overlapping = molniyaPredictor.getPassesInWindow(
+                    lateMidStart, lateMidEnd, false);
+            assertFalse("Active long pass overlapping start must not be skipped", overlapping.isEmpty());
+            assertTrue(overlapping.get(0).getEndTime().after(lateMidStart));
+        }
+
+        // Continuously visible geostationary satellite (0 deg longitude, visible from UK)
+        final String[] geoTle = {
+            "GEO-TEST",
+            "1 40000U 14001A   26046.00000000  .00000000  00000-0  00000-0 0  9999",
+            "2 40000   0.0500   0.0000 0001000   0.0000   0.0000  1.00270000 10001"
+        };
+        final Satellite geoSat = SatelliteFactory.createSatellite(new TLE(geoTle));
+        final GroundStationPosition subSatQth = new GroundStationPosition(
+                0.0, Math.toDegrees(geoSat.getPosition(GROUND_STATION, start).getLongitude()), 0.0);
+        final PassPredictor geoPredictor = new PassPredictor(new TLE(geoTle), subSatQth);
+        final Date geoEnd = new Date(start.getTime() + 2L * 3600L * 1000L);
+        final List<SatPassTime> geoPasses = geoPredictor.getPassesInWindow(start, geoEnd, false);
+        assertEquals("Continuously visible GEO should return one window-clamped pass", 1, geoPasses.size());
+        assertEquals(start, geoPasses.get(0).getStartTime());
+        assertEquals(geoEnd, geoPasses.get(0).getEndTime());
+    }
+
+    @Test
+    public void testPassSampleAndGeometryValueMethods() {
+        final PassSample s1 = new PassSample(1000L, -10.0, 25.0);
+        final PassSample s2 = new PassSample(1000L, 350.0, 25.0);
+        final PassSample s3 = new PassSample(2000L, 10.0, 40.0);
+
+        assertEquals(350.0, s1.getAzimuthDeg(), 1e-9);
+        assertEquals(new Date(1000L), s1.getTime());
+        assertEquals(s1, s2);
+        assertEquals(s1.hashCode(), s2.hashCode());
+        assertFalse(s1.equals(s3));
+        assertFalse(s1.equals("other"));
+        assertTrue(s1.toString().contains("350.00"));
+
+        final PassGeometry geom = PassGeometry.fromSamples(Arrays.asList(s1, s3));
+        assertEquals(s1, geom.getStartSample());
+        assertEquals(s3, geom.getEndSample());
+        assertEquals(new Date(2000L), geom.getTCA());
+        assertEquals(350.0, geom.getUnwrappedAzimuthDeg(0), 1e-9);
+        assertEquals(370.0, geom.getUnwrappedAzimuthDeg(1), 1e-9);
+        assertEquals(350.0, geom.getMinUnwrappedAzimuthDeg(), 1e-9);
+        assertEquals(370.0, geom.getMaxUnwrappedAzimuthDeg(), 1e-9);
+        assertEquals(2000L, geom.getMaxAzimuthRateTimeMillis());
+    }
 }

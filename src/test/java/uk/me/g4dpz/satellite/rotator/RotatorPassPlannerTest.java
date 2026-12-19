@@ -456,4 +456,107 @@ public class RotatorPassPlannerTest extends AbstractSatelliteTestBase {
         final double avgMs = (System.nanoTime() - startNs) / 1e6 / runs;
         assertTrue("Expected < 5 ms per 1200-pt plan, got " + avgMs + " ms", avgMs < 5.0);
     }
+
+    @Test
+    public void testWide360OverlapPassTimestampedMapLiveSelectsExactTurn() {
+        // Continuous 450 deg profile [90, 180, 270, 0, 90] -> planned [90, 180, 270, 360, 450]
+        final PassGeometry pass = PassGeometry.fromSamples(Arrays.asList(
+                new PassSample(0L, 90.0, 5.0),
+                new PassSample(100_000L, 180.0, 35.0),
+                new PassSample(200_000L, 270.0, 60.0),
+                new PassSample(300_000L, 0.0, 35.0),
+                new PassSample(400_000L, 90.0, 5.0)));
+
+        final RotatorCapabilities caps = RotatorCapabilities.builder()
+                .maxAzimuthDeg(450.0)
+                .maxElevationDeg(90.0)
+                .startAzimuthDeg(90.0)
+                .build();
+
+        final RotatorPassPlan plan = RotatorPassPlanner.plan(pass, caps);
+        assertEquals(RotatorPassBranch.NORMAL_EXTENDED, plan.getBranch());
+        assertEquals(0, plan.getUnwindCount());
+        assertEquals(90.0, plan.getPlannedCommands().get(0).getCommandAzimuthDeg(), 1e-6);
+        assertEquals(450.0, plan.getPlannedCommands().get(4).getCommandAzimuthDeg(), 1e-6);
+
+        // Timestamped mapLive must return 90 deg at start and 450 deg at end (no unplanned unwind)
+        assertEquals(90.0, plan.mapLive(0L, 90.0, 5.0).getCommandAzimuthDeg(), 1e-6);
+        assertEquals(450.0, plan.mapLive(400_000L, 90.0, 5.0).getCommandAzimuthDeg(), 1e-6);
+        assertEquals(405.0, plan.mapLive(350_000L, 45.0, 20.0).getCommandAzimuthDeg(), 1e-6);
+    }
+
+    @Test
+    public void testSlewLossSimulationCarriesUnwindLagAcrossTail() {
+        // 350 -> 0 unwind over 1 s at 3 deg/s, followed by 20 s of 1 deg/s commands (0 -> 20).
+        // Axis cannot finish the 350 deg unwind in 21 s, so all 21 s must be counted as loss.
+        final List<PassSample> samples = new ArrayList<PassSample>();
+        samples.add(new PassSample(0L, 350.0, 10.0));
+        for (int s = 1; s <= 21; s++) {
+            samples.add(new PassSample(s * 1000L, s - 1.0, 10.0));
+        }
+        final PassGeometry pass = PassGeometry.fromSamples(samples);
+
+        final RotatorCapabilities caps = RotatorCapabilities.builder()
+                .maxAzimuthDeg(360.0)
+                .maxElevationDeg(90.0)
+                .slewRateDegPerSec(3.0)
+                .overshootAbsorptionDeg(0.0)
+                .build();
+
+        final RotatorPassPlan plan = RotatorPassPlanner.plan(pass, caps);
+        assertEquals(1, plan.getUnwindCount());
+        assertEquals("Rate-limited axis lag must carry across the 20 s tail",
+                21.0, plan.getEstimatedSignalLossSec(), 1e-6);
+    }
+
+    @Test
+    public void testValueClassesAndValidationGuards() {
+        final RotatorCommand c1 = new RotatorCommand(120.0, 45.0, 120.0, false, false, 0.0);
+        final RotatorCommand c2 = new RotatorCommand(120.0, 45.0, 120.0, false, false, 0.0);
+        final RotatorCommand c3 = new RotatorCommand(300.0, 135.0, 120.0, true, false, 0.5);
+
+        assertEquals(c1, c2);
+        assertEquals(c1.hashCode(), c2.hashCode());
+        assertFalse(c1.equals(c3));
+        assertFalse(c1.equals("other"));
+        assertEquals(120.0, c3.getCompassAzimuthDeg(), 1e-9);
+        assertTrue(c1.toString().contains("120.00"));
+
+        assertTrue(RotatorPassBranch.FLIPPED_EXTENDED.isExtended());
+        assertTrue(RotatorPassBranch.FLIPPED_EXTENDED.startsFlipped());
+        assertTrue(RotatorPassBranch.OVER_THE_TOP_FLIPPED_TO_NORMAL.startsFlipped());
+        assertFalse(RotatorPassBranch.OVER_THE_TOP_NORMAL_TO_FLIPPED.startsFlipped());
+        assertTrue(RotatorPassBranch.OVER_THE_TOP_NORMAL_TO_FLIPPED.isOverTheTop());
+
+        final RotatorCapabilities caps = RotatorCapabilities.builder()
+                .maxAzimuthDeg(450.0)
+                .azimuthSlewRateDegPerSec(4.0)
+                .elevationSlewRateDegPerSec(2.0)
+                .startAzimuthDeg(30.0)
+                .startElevationDeg(10.0)
+                .build();
+        assertEquals(450.0, caps.getMaxAzimuthDeg(), 1e-9);
+        assertEquals(4.0, caps.getAzimuthSlewRateDegPerSec(), 1e-9);
+        assertEquals(2.0, caps.getElevationSlewRateDegPerSec(), 1e-9);
+        assertEquals(10.0, caps.getStartElevationDeg(), 1e-9);
+
+        final PassGeometry simple = PassGeometry.fromSamples(Arrays.asList(
+                new PassSample(0L, 40.0, 15.0),
+                new PassSample(10_000L, 50.0, 25.0)));
+        final RotatorPassPlan plan = RotatorPassPlanner.plan(simple, caps);
+        assertEquals(simple, plan.getPassGeometry());
+        assertEquals(caps, plan.getCapabilities());
+        assertEquals(0.0, plan.getTotalClampErrorDeg(), 1e-9);
+        assertTrue(plan.getPrePositionLeadTimeSec() >= 7.5);
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void testCapabilitiesRejectsInvalidSlewRate() {
+        RotatorCapabilities.builder().slewRateDegPerSec(0.0).build();
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void testCapabilitiesRejectsInvalidMaxAzimuth() {
+        RotatorCapabilities.builder().maxAzimuthDeg(180.0).build();
+    }
 }

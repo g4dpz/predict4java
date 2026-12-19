@@ -25,6 +25,7 @@ package uk.me.g4dpz.satellite.rotator;
 
 import uk.me.g4dpz.satellite.PassGeometry;
 import uk.me.g4dpz.satellite.PassPredictor;
+import uk.me.g4dpz.satellite.PassSample;
 
 import java.util.Collections;
 import java.util.List;
@@ -52,6 +53,7 @@ public final class RotatorPassPlan {
     private final double initialSlewDistanceDeg;
 
     // Live-mapping state for whole-pass branches (continuous or single-unwind split)
+    private final double[] plannedTargetRelDeg;
     private final double preUnwindMinRelDeg;
     private final double preUnwindMaxRelDeg;
     private final boolean hasUnwindSplit;
@@ -76,6 +78,7 @@ public final class RotatorPassPlan {
             final double estimatedSignalLossSec,
             final double prePositionLeadTimeSec,
             final double initialSlewDistanceDeg,
+            final double[] plannedTargetRelDeg,
             final double preUnwindMinRelDeg,
             final double preUnwindMaxRelDeg,
             final boolean hasUnwindSplit,
@@ -96,6 +99,7 @@ public final class RotatorPassPlan {
         this.estimatedSignalLossSec = estimatedSignalLossSec;
         this.prePositionLeadTimeSec = prePositionLeadTimeSec;
         this.initialSlewDistanceDeg = initialSlewDistanceDeg;
+        this.plannedTargetRelDeg = plannedTargetRelDeg;
         this.preUnwindMinRelDeg = preUnwindMinRelDeg;
         this.preUnwindMaxRelDeg = preUnwindMaxRelDeg;
         this.hasUnwindSplit = hasUnwindSplit;
@@ -207,9 +211,12 @@ public final class RotatorPassPlan {
     /**
      * Maps live sky look angles onto the locked branch without requiring a timestamp.
      *
-     * <p>For continuous whole-pass branches and over-the-top branches this produces the exact
-     * branch command. For a discontinuous plan with an unwind split, prefer
-     * {@link #mapLive(long, double, double)} so the planned unwind time is honoured.</p>
+     * <p>For continuous branches whose unwrapped azimuth span is under 360° and for
+     * over-the-top branches, this produces the exact branch command. For passes whose
+     * unwrapped azimuth span reaches or exceeds 360° (where the same compass bearing appears
+     * in both primary and extended turns) or discontinuous plans with an unwind split,
+     * prefer {@link #mapLive(long, double, double)} so the planned profile disambiguates the
+     * turn by timestamp.</p>
      *
      * @param skyAzimuthDeg live topocentric azimuth in degrees
      * @param skyElevationDeg live topocentric elevation in degrees
@@ -221,6 +228,10 @@ public final class RotatorPassPlan {
 
     /**
      * Maps live sky look angles at {@code timeMillis} onto the locked branch.
+     *
+     * <p>Uses the planned unwrapped azimuth at {@code timeMillis} to select the exact 360° turn,
+     * unambiguously handling wide {@code >= 360°} overlap passes, end-stop overshoots, and
+     * planned mid-pass unwind splits.</p>
      *
      * @param timeMillis live observation timestamp in Unix epoch milliseconds
      * @param skyAzimuthDeg live topocentric azimuth in degrees
@@ -258,18 +269,14 @@ public final class RotatorPassPlan {
         final double stopDeg = capabilities.getAzimuthEndStopDeg();
         final double rel = PassPredictor.normalizeAzimuthDeg(workingAz - stopDeg);
 
-        final double minRel;
-        final double maxRel;
-        if (hasUnwindSplit) {
-            if (hasTime) {
-                if (timeMillis < unwindTimeMillis) {
-                    minRel = preUnwindMinRelDeg;
-                    maxRel = preUnwindMaxRelDeg;
-                } else {
-                    minRel = postUnwindMinRelDeg;
-                    maxRel = postUnwindMaxRelDeg;
-                }
-            } else {
+        final double targetRel;
+        if (hasTime) {
+            final double expectedRel = expectedTargetRelAt(timeMillis);
+            targetRel = closestTurnToAnchor(rel, expectedRel);
+        } else {
+            final double minRel;
+            final double maxRel;
+            if (hasUnwindSplit) {
                 final double preCandidate = closestTurnToInterval(rel, preUnwindMinRelDeg, preUnwindMaxRelDeg);
                 final double postCandidate = closestTurnToInterval(rel, postUnwindMinRelDeg, postUnwindMaxRelDeg);
                 final double preDist = distanceToInterval(preCandidate, preUnwindMinRelDeg, preUnwindMaxRelDeg);
@@ -281,28 +288,81 @@ public final class RotatorPassPlan {
                     minRel = postUnwindMinRelDeg;
                     maxRel = postUnwindMaxRelDeg;
                 }
+            } else {
+                minRel = preUnwindMinRelDeg;
+                maxRel = preUnwindMaxRelDeg;
             }
-        } else {
-            minRel = preUnwindMinRelDeg;
-            maxRel = preUnwindMaxRelDeg;
+            targetRel = closestTurnToInterval(rel, minRel, maxRel);
         }
 
-        final double targetRel = closestTurnToInterval(rel, minRel, maxRel);
         return RotatorPassPlanner.mapStopRelativePoint(
                 compassAz, skyElevationDeg, targetRel, flipped, capabilities);
+    }
+
+    private double expectedTargetRelAt(final long timeMillis) {
+        final int count = plannedTargetRelDeg.length;
+        if (count == 1) {
+            return plannedTargetRelDeg[0];
+        }
+        final List<PassSample> samples = passGeometry.getSamples();
+        if (timeMillis <= samples.get(0).getTimeMillis()) {
+            return plannedTargetRelDeg[0];
+        }
+        if (timeMillis >= samples.get(count - 1).getTimeMillis()) {
+            return plannedTargetRelDeg[count - 1];
+        }
+
+        int lo = 0;
+        int hi = count - 1;
+        while (hi - lo > 1) {
+            final int mid = (lo + hi) >>> 1;
+            if (samples.get(mid).getTimeMillis() <= timeMillis) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+
+        final long tLo = samples.get(lo).getTimeMillis();
+        final long tHi = samples.get(hi).getTimeMillis();
+        final double relLo = plannedTargetRelDeg[lo];
+        final double relHi = plannedTargetRelDeg[hi];
+
+        // Do not interpolate across a planned mid-pass unwind discontinuity
+        if (Math.abs(relHi - relLo) > 180.0) {
+            if (hasUnwindSplit) {
+                return timeMillis < unwindTimeMillis ? relLo : relHi;
+            }
+            return (timeMillis - tLo) <= (tHi - timeMillis) ? relLo : relHi;
+        }
+        if (tHi <= tLo) {
+            return relLo;
+        }
+        final double frac = (double) (timeMillis - tLo) / (double) (tHi - tLo);
+        return relLo + frac * (relHi - relLo);
+    }
+
+    private static double closestTurnToAnchor(final double relIn360, final double anchorRel) {
+        final long turn = Math.round((anchorRel - relIn360) / 360.0);
+        return relIn360 + 360.0 * turn;
     }
 
     private static double closestTurnToInterval(
             final double relIn360,
             final double minRel,
             final double maxRel) {
+        final double midpoint = 0.5 * (minRel + maxRel);
         double best = relIn360;
         double bestDist = distanceToInterval(best, minRel, maxRel);
+        double bestMidDist = Math.abs(best - midpoint);
         for (int turn = -1; turn <= 2; turn++) {
             final double candidate = relIn360 + 360.0 * turn;
             final double dist = distanceToInterval(candidate, minRel, maxRel);
-            if (dist < bestDist) {
+            final double midDist = Math.abs(candidate - midpoint);
+            if (dist < bestDist - 1e-9
+                    || (Math.abs(dist - bestDist) <= 1e-9 && midDist < bestMidDist)) {
                 bestDist = dist;
+                bestMidDist = midDist;
                 best = candidate;
             }
         }
