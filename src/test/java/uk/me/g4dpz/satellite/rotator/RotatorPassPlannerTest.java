@@ -559,4 +559,181 @@ public class RotatorPassPlannerTest extends AbstractSatelliteTestBase {
     public void testCapabilitiesRejectsInvalidMaxAzimuth() {
         RotatorCapabilities.builder().maxAzimuthDeg(180.0).build();
     }
+
+    @Test
+    public void testOverTheTopExtendedBandSelectionAndErrorRejection() {
+        // Synthetic North->South pass grazing 1.5 deg east of zenith (AOS ~ 1 deg, LOS ~ 179 deg)
+        final List<PassSample> samples = new ArrayList<PassSample>();
+        final double offsetRad = Math.toRadians(1.5);
+        for (int s = 0; s <= 400; s++) {
+            final double u = (s - 200.0) / 200.0;
+            final double alongRad = -u * Math.toRadians(88.0); // +88 (north) -> -88 (south)
+            final double east = Math.sin(offsetRad);
+            final double north = Math.cos(offsetRad) * Math.sin(alongRad);
+            final double up = Math.cos(offsetRad) * Math.cos(alongRad);
+            final double azDeg = PassPredictor.normalizeAzimuthDeg(Math.toDegrees(Math.atan2(east, north)));
+            final double elDeg = Math.toDegrees(Math.asin(Math.max(-1.0, Math.min(1.0, up))));
+            samples.add(new PassSample(s * 1000L, azDeg, elDeg));
+        }
+        final PassGeometry zenithPass = PassGeometry.fromSamples(samples);
+
+        // On 450 deg mount starting near 365 deg, over-the-top chooses the extended 360+ plane
+        final RotatorCapabilities extendedOtt = RotatorCapabilities.builder()
+                .maxAzimuthDeg(450.0)
+                .maxElevationDeg(180.0)
+                .allowFlip(true)
+                .allowOverTheTop(true)
+                .keyholeThresholdDeg(80.0)
+                .maxOverTheTopPointingErrorDeg(5.0)
+                .slewRateDegPerSec(3.0)
+                .startAzimuthDeg(365.0)
+                .build();
+        final RotatorPassPlan ottPlan = RotatorPassPlanner.plan(zenithPass, extendedOtt);
+        assertTrue(ottPlan.getBranch().isOverTheTop());
+        assertTrue("Over-the-top plane should use extended band near 360 deg",
+                ottPlan.getPlannedCommands().get(0).getCommandAzimuthDeg() >= 360.0);
+
+        // Tight pointing error cap (0.5 deg < 1.5 deg offset) rejects over-the-top cleanly
+        final RotatorCapabilities tightErrCaps = RotatorCapabilities.builder()
+                .maxAzimuthDeg(360.0)
+                .maxElevationDeg(180.0)
+                .allowFlip(true)
+                .allowOverTheTop(true)
+                .keyholeThresholdDeg(80.0)
+                .maxOverTheTopPointingErrorDeg(0.5)
+                .slewRateDegPerSec(3.0)
+                .build();
+        final RotatorPassPlan rejectedPlan = RotatorPassPlanner.plan(zenithPass, tightErrCaps);
+        assertFalse(rejectedPlan.getBranch().isOverTheTop());
+    }
+
+    @Test
+    public void testMultiTurnSpiralUsesFallbackWrappedPlan() {
+        // Synthetic >720 deg spiral cannot be resolved with 0 or 1 unwind; exercises fallback path
+        final List<PassSample> samples = new ArrayList<PassSample>();
+        for (int i = 0; i <= 24; i++) {
+            final double az = PassPredictor.normalizeAzimuthDeg(i * 45.0); // 1080 deg total sweep
+            samples.add(new PassSample(i * 10_000L, az, 30.0));
+        }
+        final PassGeometry spiral = PassGeometry.fromSamples(samples);
+        final RotatorCapabilities caps = RotatorCapabilities.builder()
+                .maxAzimuthDeg(360.0)
+                .maxElevationDeg(90.0)
+                .overshootAbsorptionDeg(0.0)
+                .build();
+
+        final RotatorPassPlan plan = RotatorPassPlanner.plan(spiral, caps);
+        assertEquals(spiral.getSampleCount(), plan.getPlannedCommands().size());
+        assertTrue(plan.getUnwindCount() >= 2);
+    }
+
+    @Test
+    public void testMapLiveEdgeCasesSingleSamplePreAosPostLosAndSplitFallback() {
+        // Single-sample pass
+        final PassGeometry single = PassGeometry.fromSamples(
+                java.util.Collections.singletonList(new PassSample(10_000L, 45.0, 30.0)));
+        final RotatorPassPlan singlePlan = RotatorPassPlanner.plan(single, RotatorCapabilities.builder().build());
+        assertEquals(45.0, singlePlan.mapLive(5_000L, 45.0, 30.0).getCommandAzimuthDeg(), 1e-6);
+        assertEquals(45.0, singlePlan.mapLive(20_000L, 45.0, 30.0).getCommandAzimuthDeg(), 1e-6);
+
+        // Discontinuous split plan: timestamp-free mapLive + pre-AOS / post-LOS timestamps
+        final PassGeometry splitPass = PassGeometry.fromSamples(Arrays.asList(
+                new PassSample(10_000L, 350.0, 5.0),
+                new PassSample(20_000L, 0.0, 10.0),
+                new PassSample(30_000L, 45.0, 60.0),
+                new PassSample(40_000L, 90.0, 30.0),
+                new PassSample(50_000L, 100.0, 5.0)));
+        final RotatorPassPlan splitPlan = RotatorPassPlanner.plan(
+                splitPass,
+                RotatorCapabilities.builder().maxAzimuthDeg(450.0).allowFlip(false).build());
+        assertTrue(splitPlan.hasUnwindSplit());
+        assertEquals(350.0, splitPlan.mapLive(350.0, 5.0).getCommandAzimuthDeg(), 1e-6);
+        assertEquals(45.0, splitPlan.mapLive(45.0, 60.0).getCommandAzimuthDeg(), 1e-6);
+        assertEquals(350.0, splitPlan.mapLive(5_000L, 350.0, 5.0).getCommandAzimuthDeg(), 1e-6);
+        assertEquals(100.0, splitPlan.mapLive(60_000L, 100.0, 5.0).getCommandAzimuthDeg(), 1e-6);
+        assertEquals(350.0, splitPlan.mapLive(15_000L, 350.0, 7.0).getCommandAzimuthDeg(), 1e-6);
+
+        // Non-finite mapLive rejected
+        assertThrowsIllegalArg(new Runnable() {
+            @Override
+            public void run() {
+                singlePlan.mapLive(Double.NaN, 10.0);
+            }
+        });
+    }
+
+    @Test
+    public void testNullPlannerArgsCommandSelfEqualsAndRemainingCapabilityGuards() {
+        final RotatorCommand cmd = new RotatorCommand(90.0, 30.0, 90.0, false, false, 0.0);
+        assertTrue(cmd.equals(cmd));
+
+        final PassGeometry simple = PassGeometry.fromSamples(Arrays.asList(
+                new PassSample(0L, 10.0, 10.0),
+                new PassSample(10_000L, 20.0, 20.0)));
+        final RotatorCapabilities valid = RotatorCapabilities.builder().build();
+
+        assertThrowsIllegalArg(new Runnable() {
+            @Override
+            public void run() {
+                RotatorPassPlanner.plan(null, valid);
+            }
+        });
+        assertThrowsIllegalArg(new Runnable() {
+            @Override
+            public void run() {
+                RotatorPassPlanner.plan(simple, null);
+            }
+        });
+        assertThrowsIllegalArg(new Runnable() {
+            @Override
+            public void run() {
+                RotatorCapabilities.builder().azimuthEndStopDeg(Double.NaN).build();
+            }
+        });
+        assertThrowsIllegalArg(new Runnable() {
+            @Override
+            public void run() {
+                RotatorCapabilities.builder().minElevationDeg(50.0).maxElevationDeg(20.0).build();
+            }
+        });
+        assertThrowsIllegalArg(new Runnable() {
+            @Override
+            public void run() {
+                RotatorCapabilities.builder().keyholeThresholdDeg(95.0).build();
+            }
+        });
+        assertThrowsIllegalArg(new Runnable() {
+            @Override
+            public void run() {
+                RotatorCapabilities.builder().maxOverTheTopPointingErrorDeg(60.0).build();
+            }
+        });
+        assertThrowsIllegalArg(new Runnable() {
+            @Override
+            public void run() {
+                RotatorCapabilities.builder().elevationSlewRateDegPerSec(-1.0).build();
+            }
+        });
+        assertThrowsIllegalArg(new Runnable() {
+            @Override
+            public void run() {
+                RotatorCapabilities.builder().overshootAbsorptionDeg(-0.5).build();
+            }
+        });
+        assertThrowsIllegalArg(new Runnable() {
+            @Override
+            public void run() {
+                RotatorCapabilities.builder().startAzimuthDeg(Double.POSITIVE_INFINITY).build();
+            }
+        });
+    }
+
+    private static void assertThrowsIllegalArg(final Runnable action) {
+        try {
+            action.run();
+            org.junit.Assert.fail("Expected IllegalArgumentException");
+        } catch (final IllegalArgumentException expected) {
+            // expected
+        }
+    }
 }

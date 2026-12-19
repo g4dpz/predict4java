@@ -258,4 +258,111 @@ public class PassGeometryTest extends AbstractSatelliteTestBase {
         assertEquals(370.0, geom.getMaxUnwrappedAzimuthDeg(), 1e-9);
         assertEquals(2000L, geom.getMaxAzimuthRateTimeMillis());
     }
+
+    @Test
+    public void testNearZenithRealPassTriggersAdaptiveSubdivision() throws Exception {
+        final TLE tle = new TLE(LEO_TLE);
+        final Satellite sat = SatelliteFactory.createSatellite(tle);
+        // Pick a ground station directly underneath the ISS at a chosen epoch + 10 min
+        // so the satellite passes right over zenith (> 89 deg elevation).
+        final Date overheadTime = new Date(new DateTime(EPOCH).getMillis() + 600_000L);
+        final SatPos subSat = sat.getPosition(GROUND_STATION, overheadTime);
+        final GroundStationPosition zenithQth = new GroundStationPosition(
+                Math.toDegrees(subSat.getLatitude()),
+                Math.toDegrees(subSat.getLongitude()),
+                0.0);
+
+        final PassPredictor predictor = new PassPredictor(tle, zenithQth);
+        final Date searchStart = new Date(overheadTime.getTime() - 15L * 60L * 1000L);
+        final SatPassTime zenithPass = predictor.nextSatPass(searchStart, false, true);
+        assertTrue("Overhead station should observe > 88 deg pass, got " + zenithPass.getMaxEl(),
+                zenithPass.getMaxEl() > 88.0);
+
+        final PassGeometry geom = predictor.analyzePass(zenithPass);
+        final long durationSec = (zenithPass.getEndTime().getTime() - zenithPass.getStartTime().getTime()) / 1000L;
+        assertTrue("Adaptive zenith subdivision should add extra samples beyond 1 Hz",
+                geom.getSampleCount() > durationSec + 1);
+        assertTrue(geom.getMaxAzimuthRateDegPerSec() > 5.0);
+    }
+
+    @Test
+    public void testValidationGuardsForSampleGeometryAndPredictor() throws Exception {
+        // Non-finite PassSample
+        assertThrowsIllegalArg(new Runnable() {
+            @Override
+            public void run() {
+                new PassSample(0L, Double.NaN, 10.0);
+            }
+        });
+        assertThrowsIllegalArg(new Runnable() {
+            @Override
+            public void run() {
+                new PassSample(0L, 10.0, Double.POSITIVE_INFINITY);
+            }
+        });
+
+        // PassGeometry null element and non-finite stop
+        assertThrowsIllegalArg(new Runnable() {
+            @Override
+            public void run() {
+                PassGeometry.fromSamples(Arrays.asList(new PassSample(0L, 10.0, 10.0), null));
+            }
+        });
+        final PassGeometry single = PassGeometry.fromSamples(
+                Collections.singletonList(new PassSample(1000L, 45.0, 20.0)));
+        assertThrowsIllegalArg(new Runnable() {
+            @Override
+            public void run() {
+                single.crossesAzimuth(Double.NaN);
+            }
+        });
+
+        // PassPredictor guards and degenerate cases
+        final PassPredictor predictor = new PassPredictor(new TLE(LEO_TLE), GROUND_STATION);
+        final Date now = new DateTime(EPOCH).toDate();
+        assertTrue(predictor.getPassesInWindow(now, now, false).isEmpty());
+
+        final SatPassTime zeroDuration = new SatPassTime(now, now, now, "none", 0, 0, 10.0);
+        assertEquals(zeroDuration, predictor.refinePassPeak(zeroDuration));
+
+        try {
+            predictor.refinePassPeak(null);
+            org.junit.Assert.fail("Expected IllegalArgumentException");
+        } catch (final IllegalArgumentException expected) {
+            // expected
+        }
+        try {
+            predictor.getPassesInWindow(null, now, false);
+            org.junit.Assert.fail("Expected IllegalArgumentException");
+        } catch (final IllegalArgumentException expected) {
+            // expected
+        }
+        try {
+            predictor.analyzePass((SatPassTime) null);
+            org.junit.Assert.fail("Expected IllegalArgumentException");
+        } catch (final IllegalArgumentException expected) {
+            // expected
+        }
+        try {
+            predictor.analyzePass(null, now);
+            org.junit.Assert.fail("Expected IllegalArgumentException");
+        } catch (final IllegalArgumentException expected) {
+            // expected
+        }
+        try {
+            predictor.analyzePass(new Date(now.getTime() + 1000L), now);
+            org.junit.Assert.fail("Expected IllegalArgumentException");
+        } catch (final IllegalArgumentException expected) {
+            // expected
+        }
+    }
+
+    private static void assertThrowsIllegalArg(final Runnable action) {
+        try {
+            action.run();
+            org.junit.Assert.fail("Expected IllegalArgumentException");
+        } catch (final IllegalArgumentException expected) {
+            // expected
+        }
+    }
 }
